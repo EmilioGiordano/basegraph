@@ -189,6 +189,7 @@ fn run(cli: &Cli) -> Result<report::Report> {
     let mut report = done.context("no workspace to test")?;
     report.no_commits = snapshot.no_commits;
     report.not_run_why = workspaces::reasons(&snapshot.dir, &report.not_run, &tested);
+    workspaces::set_apart(&snapshot.dir, &mut report, &tested);
     let _ = std::fs::write(&saved, report.text());
     Ok(report)
 }

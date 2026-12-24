@@ -7,7 +7,8 @@ use anyhow::{bail, Context, Result};
 
 use crate::build::{workspace, Package, Program, TestBinary};
 use crate::is_rust;
-use crate::sites::NewTest;
+use crate::report::{Report, Verdict};
+use crate::sites::{Fixed, NewTest};
 use crate::snapshot::ChangedFile;
 use crate::test_files::Modules;
 
@@ -142,19 +143,59 @@ pub fn reasons(
 }
 
 fn reason(root: &Path, file: &str, tested: &BTreeSet<PathBuf>) -> Option<String> {
+    let home = home_of(root, file)?;
+    if tested.contains(&home.package_dir) {
+        return Some("ignored or left out by a cfg".to_string());
+    }
+    Some(format!("to run them {}", home.options))
+}
+
+/// "No test runs it" is not known of a function when the tests of its own package did not run.
+pub fn set_apart(root: &Path, report: &mut Report, tested: &BTreeSet<PathBuf>) {
+    let mut homes: BTreeMap<String, Option<Home>> = BTreeMap::new();
+    let Report { sites, fixed, .. } = report;
+    sites.retain(|(site, verdict)| {
+        if !matches!(verdict, Verdict::Unreached | Verdict::NewCode(0)) {
+            return true;
+        }
+        let home = homes
+            .entry(site.file.clone())
+            .or_insert_with(|| home_of(root, &site.file));
+        let Some(home) = home.as_ref().filter(|h| !tested.contains(&h.package_dir)) else {
+            return true;
+        };
+        fixed.push(Fixed {
+            file: site.file.clone(),
+            label: site.function.label.clone(),
+            reason: format!(
+                "the tests of this package did not run, {} for them",
+                home.options
+            ),
+        });
+        false
+    });
+}
+
+struct Home {
+    package_dir: PathBuf,
+    /// What to add to the command for the tests of the package.
+    options: String,
+}
+
+fn home_of(root: &Path, file: &str) -> Option<Home> {
     let path = root.join(file);
     let mut above = path.ancestors().skip(1).take_while(|d| d.starts_with(root));
     let home = above.find(|d| d.join("Cargo.toml").exists())?;
     let found = workspace(home).ok()?;
     let package = owner(&found.packages, &path)?;
-    if tested.contains(&package.dir) {
-        return Some("ignored or left out by a cfg".to_string());
-    }
     let dir = found.root.strip_prefix(root).ok()?;
-    let mut options = format!("to run them add -p {}", package.name);
+    let mut options = format!("add -p {}", package.name);
     if dir != Path::new("") {
         let dir = dir.display().to_string().replace('\\', "/");
         options.push_str(&format!(" --cargo-dir {dir}"));
     }
-    Some(options)
+    Some(Home {
+        package_dir: package.dir.clone(),
+        options,
+    })
 }

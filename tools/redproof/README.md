@@ -39,7 +39,8 @@ several in a line.
   code. Old and new code do not fit together, and that is all it shows.
 - `UNPROVEN`: tests run it and all pass without the change. Right for a refactor or a
   speed-up. Otherwise a test is missing.
-- `UNREACHED`: no test runs it.
+- `UNREACHED`: no test of its package runs it. When the tests of its package did not run, it is
+  `UNCHECKED`, with the options to add.
 - `NEW`: how many functions did not exist and are run by tests. That is all it says of them.
 - `TIMEOUT`: without the change the test does not finish. An endless loop that was fixed, or
   only slower old code: read it.
