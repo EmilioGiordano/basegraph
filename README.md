@@ -21,6 +21,8 @@ cargo install --path .
 
 This puts the `codegraph` binary on your `PATH`.
 
+To install only [`redproof`](#redproof), add `--bin redproof`.
+
 ## Quickstart
 
 ```bash
@@ -155,6 +157,22 @@ CodeGraph is a fast, name-based static analyzer, not a type checker. Honestly:
   trait object aren't static call edges and won't appear as `Calls`.
 
 Missing edges are always omissions, never wrong data.
+
+## redproof
+
+A second tool in this repository: **would the tests of this branch fail without its change?**
+It answers for each changed function by taking its change out and running the tests, so an
+agent, or whoever reviews its work, does not have to trust that the tests prove something.
+
+```bash
+cargo install --path . --bin redproof
+
+# then, from any folder of a Rust project under git
+redproof --tests-only   # while writing tests: does each new one fail on the old code?
+redproof --quick        # at the end: does some changed function lack a test?
+```
+
+What each answer means, and what it cannot tell: [tools/redproof](tools/redproof/README.md).
 
 ## Roadmap
 
