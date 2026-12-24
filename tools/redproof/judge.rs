@@ -343,10 +343,15 @@ impl OldRunner {
         }
         if built.homeless.contains(test) {
             return Ok(if runs_new_code {
-                TestVerdict::NeedsChange
+                TestVerdict::NewPlace
             } else {
                 TestVerdict::Unclear("in a new file or module, and runs no new function")
             });
+        }
+        if built.taken_along.contains(test) {
+            return Ok(TestVerdict::Unclear(
+                "in a macro call that does not compile on the old code",
+            ));
         }
         let wanted = &bench.cases[at];
         let home = &bench.runner.binaries[wanted.binary];
@@ -359,8 +364,9 @@ impl OldRunner {
                 "not found under this name in the old code",
             ));
         };
-        // It passed twice with the change, the second time alone as here.
-        for _ in 0..2 {
+        // It passed twice with the change, the second time alone as here. The build with the
+        // change is gone by now, so a third failure stands in for one more pass.
+        for _ in 0..3 {
             match self.runner.run(case, None, None, bench.limit(at) * 3)? {
                 Outcome::Pass if built.new_manifest => {
                     return Ok(TestVerdict::Unclear(

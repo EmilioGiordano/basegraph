@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::functions::{FileIndex, Function, Import, Other};
+use crate::functions::{FileIndex, Function, Import, Other, Test};
 use crate::revive::{rebound, Revivals};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +117,11 @@ impl Changes {
     }
 
     fn add_new_tests(&mut self, file: &str, old: &FileIndex, new: &FileIndex) {
-        let changed = new.tests.iter().filter(|t| !old.tests.contains(t));
+        let known = |t: &Test| {
+            let same = |o: &Test| o.path == t.path && o.tokens == t.tokens;
+            old.tests.iter().any(same)
+        };
+        let changed = new.tests.iter().filter(|t| !known(t));
         self.new_tests.extend(changed.map(|t| NewTest {
             file: file.to_string(),
             path: t.path.clone(),
@@ -155,8 +159,15 @@ impl Changes {
             let reason = if kept { "item changed" } else { "item removed" };
             self.fix(file, &item.label, reason);
         }
-        // The code that uses a new item is what gets a line.
+        // The code that uses a new item is what gets a line, but a macro can hold anything.
         self.beyond_switches |= !left.is_empty();
+        for call in left.iter().filter(|i| i.is_macro_call()) {
+            self.fix(
+                file,
+                &call.label,
+                "may make code or tests that have no name here",
+            );
+        }
         self.add_imports(file, old, new);
     }
 
@@ -167,6 +178,9 @@ impl Changes {
                 self.fix(file, &format!("use {name}"), "import changed");
             } else if name == "*" {
                 self.fix(file, &format!("use {path}"), "import removed");
+            } else if new.named.contains(name) {
+                // A glob, the prelude or this file gives the name now.
+                self.fix(file, &format!("use {name}"), "import changed");
             } else if !old.named.contains(name) {
                 // Code that named it had to change and has its own line.
                 self.fix(
@@ -351,6 +365,15 @@ mod tests {
             "impl A"
         );
         assert_eq!(line("impl Marker for X {}", ""), "impl X");
+        assert_eq!(line("", "#[cfg(test)] table!(a);"), "table! call");
+        assert_eq!(line("", "table!(a);"), "table! call");
+        assert_eq!(
+            line(
+                &format!("use a::*; use b::LIMIT; {f}"),
+                &format!("use a::*; {f}")
+            ),
+            "use LIMIT"
+        );
         assert_eq!(line("trait T: A {}", "trait T: B {}"), "trait T");
         assert_eq!(
             line("#[cfg(a)] mod m {}", "#[cfg(b)] mod m {}"),

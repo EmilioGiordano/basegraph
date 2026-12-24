@@ -25,6 +25,8 @@ pub enum TestVerdict {
     Hangs,
     /// It uses something the change added.
     NeedsChange,
+    /// It runs new code from a file or module that the old code does not have.
+    NewPlace,
     NeverRed,
     /// Why the old code cannot tell.
     Unclear(&'static str),
@@ -52,7 +54,10 @@ impl Report {
     /// Whether some line needs a look.
     pub fn has_gaps(&self) -> bool {
         let gap = |v: &Verdict| !matches!(v, Verdict::Proven(_) | Verdict::NewCode(1..));
-        let test_gap = |v: &TestVerdict| !matches!(v, TestVerdict::Red | TestVerdict::NeedsChange);
+        let test_gap = |v: &TestVerdict| {
+            use TestVerdict::{NeedsChange, NewPlace, Red};
+            !matches!(v, Red | NeedsChange | NewPlace)
+        };
         self.sites.iter().any(|(_, v)| gap(v))
             || self.new_tests.iter().any(|(_, v)| test_gap(v))
             || !self.broken.is_empty()
@@ -71,7 +76,7 @@ impl Report {
     fn test_lines(&self, out: &mut String) {
         for (test, verdict) in &self.new_tests {
             let (tag, note) = match verdict {
-                TestVerdict::Red | TestVerdict::NeedsChange => continue,
+                TestVerdict::Red | TestVerdict::NeedsChange | TestVerdict::NewPlace => continue,
                 TestVerdict::Hangs => ("TIMEOUT", "does not finish on the old code"),
                 TestVerdict::NeverRed => ("NEVER RED", "passes on the old code"),
                 TestVerdict::Unclear(why) => ("UNCLEAR", *why),
@@ -159,10 +164,13 @@ impl Report {
             self.new_tests.len(),
             count(TestVerdict::Red),
         );
-        match count(TestVerdict::NeedsChange) {
-            0 => {}
-            n => {
-                let _ = write!(out, ", {n} do not compile on it");
+        for (verdict, what) in [
+            (TestVerdict::NeedsChange, "do not compile on it"),
+            (TestVerdict::NewPlace, "test new files or modules"),
+        ] {
+            let tests = count(verdict);
+            if tests > 0 {
+                let _ = write!(out, ", {tests} {what}");
             }
         }
         out.push('\n');

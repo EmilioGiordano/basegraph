@@ -92,13 +92,16 @@ pub fn build_tests(
             messages.iter().filter_map(test_binary).collect(),
         ));
     }
-    let errors: Vec<CompileError> = messages
+    let mut errors: Vec<CompileError> = messages
         .iter()
         .filter_map(|m| compile_error(&[dir, root], m))
         .collect();
     if errors.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("cargo could not build the tests:\n{}", stderr.trim());
+        // Cargo itself failed, as on a manifest it cannot read.
+        errors.push(CompileError {
+            places: Vec::new(),
+            text: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
     }
     Ok(Build::Failed(errors))
 }

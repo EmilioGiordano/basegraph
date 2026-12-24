@@ -11,7 +11,10 @@ It checks the working tree, uncommitted changes included, against the merge base
 
 ## Reading the answer
 
-One line for each thing to know, `TAG subject | note`. New tests come first, then functions as
+The first line counts the new tests. Those that `test new files or modules` run new code from
+a place the old code does not have, so they could not be tried on it.
+
+Then one line for each thing to know, `TAG subject | note`. New tests come first, then functions as
 `name:line`. Functions with the same lack share the line of their file.
 
 - `PROVEN`: this test fails when this function alone gets its old body back. Others may too.
@@ -68,6 +71,8 @@ when there is no report, with the reason on stderr.
 - `PROVEN` means that a test notices this change. The old body runs next to the other new
   code, so the failure need not be the bug of the issue.
 - Doctests are not run. Property tests run with one fixed seed.
+- A test that fails at random can still count as red on the old code: it takes two passes with
+  the change and three failures without it.
 - Changes inside macro calls, in build scripts and in files that are not Rust are `UNCHECKED`.
 - No line for changed test helpers and fixtures, `.md` files, files with a leading dot and
   saved seeds of property tests.

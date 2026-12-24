@@ -27,6 +27,8 @@ pub struct Built {
     pub uncompilable: BTreeSet<NewTest>,
     /// New tests whose file or module the old code does not have.
     pub homeless: BTreeSet<NewTest>,
+    /// New tests that went with others that do not compile.
+    pub taken_along: BTreeSet<NewTest>,
     /// The new manifest or lock file stayed.
     pub new_manifest: bool,
 }
@@ -48,8 +50,16 @@ pub fn build(
         .iter()
         .map(|f| is_test_file(&snapshot.dir, f.name()))
         .collect();
+    let packages = new_or_gone_packages(files);
     for (file, for_tests) in files.iter().zip(for_tests) {
-        if for_tests {
+        if packages
+            .iter()
+            .any(|p| Path::new(file.name()).starts_with(p))
+        {
+            // The new manifests list these packages, and the old code never uses them.
+            let in_it = |t: &&NewTest| Some(&t.file) == file.path.as_ref();
+            out.homeless.extend(new_tests.iter().filter(in_it).cloned());
+        } else if for_tests {
             if let (Some(path), true) = (&file.path, is_rust(file)) {
                 let path = snapshot.dir.join(path);
                 write(&path, &split_imports(&read_source(&path)?)?)?;
@@ -63,7 +73,8 @@ pub fn build(
             let lost = |t: &&NewTest| Some(&t.file) == file.path.as_ref() && !modules.hold(&t.path);
             out.homeless.extend(new_tests.iter().filter(lost).cloned());
             with_tests.extend(path.map(|p| (p, false)));
-        } else {
+        } else if file.old_path.is_some() {
+            // An added one stays: the old code cannot use it, but a new test may.
             snapshot.put_back(file)?;
         }
     }
@@ -81,11 +92,17 @@ pub fn build(
                 continue;
             };
             progress = true;
-            let lost = |t: &&NewTest| {
-                gone.contains(&t.path) && same_file(&snapshot.dir.join(&t.file), path)
-            };
-            out.uncompilable
-                .extend(new_tests.iter().filter(lost).cloned());
+            for unit in gone {
+                let lost = |t: &&NewTest| {
+                    unit.tests.contains(&t.path) && same_file(&snapshot.dir.join(&t.file), path)
+                };
+                let into = if unit.tests.len() > 1 {
+                    &mut out.taken_along
+                } else {
+                    &mut out.uncompilable
+                };
+                into.extend(new_tests.iter().filter(lost).cloned());
+            }
         }
         if !progress {
             let first = errors.first().map(|e| e.text.clone());
@@ -98,6 +115,21 @@ pub fn build(
 fn is_manifest(path: &str) -> bool {
     let name = Path::new(path).file_name().and_then(|n| n.to_str());
     matches!(name, Some("Cargo.toml" | "Cargo.lock"))
+}
+
+/// The folders whose manifest the change added or removed.
+fn new_or_gone_packages(files: &[ChangedFile]) -> Vec<&Path> {
+    let moved = |f: &&ChangedFile| f.path != f.old_path;
+    let manifests = files
+        .iter()
+        .filter(moved)
+        .flat_map(|f| [&f.path, &f.old_path]);
+    let manifests = manifests.flatten().map(Path::new);
+    let folders = manifests.filter(|p| p.file_name().is_some_and(|n| n == "Cargo.toml"));
+    folders
+        .filter_map(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
 }
 
 /// The inline modules of the old file that got their new tests.
@@ -145,8 +177,8 @@ fn with_tests_of(new: &str, mut old: String) -> Result<(String, Modules)> {
     }
     let mut pieces: BTreeMap<String, String> = BTreeMap::new();
     for region in test_regions(new)? {
-        let text = pieces.entry(region.module).or_default();
-        text.push_str(&format!("\n{}\n", &new[region.range]));
+        let text = pieces.entry(region.module.clone()).or_default();
+        text.push_str(&region.text(new));
     }
     let mut ends: Vec<(String, usize)> = module_ends(&old)?.into_iter().collect();
     ends.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
@@ -161,13 +193,9 @@ fn with_tests_of(new: &str, mut old: String) -> Result<(String, Modules)> {
     Ok((old, modules))
 }
 
-/// Takes the smallest pieces of test code with errors out of the file. Gives the tests that
-/// went with them, `None` when no error is in its test code.
-fn drop_broken(
-    path: &Path,
-    whole: bool,
-    errors: &[CompileError],
-) -> Result<Option<BTreeSet<String>>> {
+/// Takes the smallest pieces of test code with errors out of the file and gives them back,
+/// `None` when no error is in its test code.
+fn drop_broken(path: &Path, whole: bool, errors: &[CompileError]) -> Result<Option<Vec<Unit>>> {
     let lines: Vec<&Range<usize>> = errors
         .iter()
         .filter_map(|e| e.places.first())
@@ -186,17 +214,28 @@ fn drop_broken(
         blank(&mut text, &unit.range);
     }
     write(path, &text)?;
-    Ok(Some(broken.into_iter().flat_map(|u| u.tests).collect()))
+    Ok(Some(broken))
 }
 
 fn broken_units(text: &str, whole: bool, errors: &[&Range<usize>]) -> Result<Vec<Unit>> {
     let line = |at: usize| text[..at].bytes().filter(|b| *b == b'\n').count() + 1;
-    let mut units = test_units(text, whole)?;
-    units.retain(|unit| {
-        let (first, last) = (line(unit.range.start), line(unit.range.end));
-        errors.iter().any(|e| first <= e.start && e.end <= last + 1)
-    });
-    Ok(units)
+    let units: Vec<(Unit, (usize, usize))> = test_units(text, whole)?
+        .into_iter()
+        .map(|u| (line(u.range.start), line(u.range.end), u))
+        .map(|(first, last, unit)| (unit, (first, last)))
+        .collect();
+    let mut broken = BTreeSet::new();
+    for error in errors {
+        let holds = |(first, last): &(usize, usize)| *first <= error.start && error.end <= last + 1;
+        let around = units.iter().map(|(_, lines)| lines).filter(|l| holds(l));
+        // Units that share their lines cannot be told apart.
+        let smallest = around.min_by_key(|(first, last)| last - first);
+        broken.extend(smallest.copied());
+    }
+    let hit = units
+        .into_iter()
+        .filter(|(_, lines)| broken.contains(lines));
+    Ok(hit.map(|(unit, _)| unit).collect())
 }
 
 /// Keeps the line numbers of what follows.

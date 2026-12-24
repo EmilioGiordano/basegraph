@@ -21,7 +21,17 @@ pub fn is_test_file(root: &Path, file: &str) -> bool {
     let top = inside
         .and_then(|p| p.components().next())
         .and_then(|c| c.as_os_str().to_str());
-    matches!(top, Some("tests" | "benches" | "examples")) || declared_for_tests(root, path, 0)
+    matches!(top, Some("tests" | "benches" | "examples"))
+        || is_test_data(path)
+        || declared_for_tests(root, path, 0)
+}
+
+/// What tests compare with or read, next to the code by the usual names.
+fn is_test_data(path: &Path) -> bool {
+    let is_rust = path.extension().is_some_and(|e| e == "rs");
+    let mut folders = path.iter().filter_map(|p| p.to_str());
+    let named = |f: &str| matches!(f, "snapshots" | "testdata" | "test_data" | "fixtures");
+    !is_rust && folders.any(named)
 }
 
 pub fn is_build_script(root: &Path, file: &str) -> bool {
@@ -125,5 +135,7 @@ mod tests {
         assert!(is_test_file(root, "tests/it.rs"));
         assert!(!is_test_file(root, "src/examples/loader.rs"));
         assert!(!is_build_script(root, "src/rebuild.rs"));
+        assert!(is_test_file(root, "src/snapshots/a.snap"));
+        assert!(!is_test_file(root, "src/fixtures/a.rs"));
     }
 }

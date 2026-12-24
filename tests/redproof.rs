@@ -535,3 +535,99 @@ fn quick_runs_only_the_new_tests() {
     assert!(line(&report, " b:").starts_with("UNREACHED"));
     assert!(line(&text(&repo.redproof()), " b:").starts_with("UNPROVEN"));
 }
+
+#[test]
+fn a_new_file_that_only_a_test_reads_proves_nothing() {
+    let report = check(
+        "expected",
+        &[("src/lib.rs", "pub fn a() -> u8 { 1 }\npub fn b() {}\n")],
+        &[
+            (
+                "src/lib.rs",
+                "pub fn a() -> u8 { 1 }
+pub fn b() { a(); }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn as_expected() {
+        let expected = std::fs::read_to_string(\"src/expected.txt\").unwrap();
+        assert_eq!(super::a().to_string(), expected.trim());
+    }
+}
+",
+            ),
+            ("src/expected.txt", "1\n"),
+        ],
+        &[("as_expected", "NEVER RED")],
+    );
+    assert!(
+        report.contains("1 new tests, 0 fail on the old code"),
+        "{report}"
+    );
+}
+
+#[test]
+fn one_broken_test_in_a_macro_leaves_the_others() {
+    let suite = "macro_rules! suite { ($($t:tt)*) => { $($t)* } }\n";
+    let report = check(
+        "suite",
+        &[(
+            "src/lib.rs",
+            &format!("{suite}pub fn kept() -> u8 {{ 1 }}\n"),
+        )],
+        &[(
+            "src/lib.rs",
+            &format!(
+                "{suite}pub fn kept() -> u8 {{ 1 }}
+pub fn fresh() -> u8 {{ 2 }}
+suite! {{
+    #[test]
+    fn old_one() {{ assert_eq!(kept(), 1); }}
+    #[test]
+    fn new_one() {{ assert_eq!(fresh(), 2); }}
+}}
+"
+            ),
+        )],
+        &[("old_one", "NEVER RED")],
+    );
+    assert!(
+        report.contains("0 fail on the old code, 1 do not compile on it"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_new_workspace_crate_does_not_stop_the_old_build() {
+    let root = |members: &str, needs: &str| {
+        format!("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{needs}[workspace]\nmembers = [{members}]\n")
+    };
+    let report = check(
+        "crate",
+        &[
+            ("Cargo.toml", &root("", "")),
+            ("src/lib.rs", "pub fn a() -> u8 { 1 }\n"),
+        ],
+        &[
+            (
+                "Cargo.toml",
+                &root("\"extra\"", "[dependencies]\nextra = { path = \"extra\" }\n"),
+            ),
+            (
+                "extra/Cargo.toml",
+                "[package]\nname = \"extra\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            (
+                "extra/src/lib.rs",
+                "pub fn two() -> u8 { 2 }\n#[cfg(test)] mod tests { #[test] fn t() { assert_eq!(super::two(), 2); } }\n",
+            ),
+            ("src/lib.rs", "pub fn a() -> u8 { extra::two() }\n"),
+            ("tests/it.rs", "#[test] fn a_is_two() { assert_eq!(demo::a(), 2); }\n"),
+        ],
+        &[(" a:", "PROVEN"), ("extra/Cargo.toml", "UNCHECKED")],
+    );
+    assert!(
+        report.contains("2 new tests, 1 fail on the old code, 1 test new files or modules"),
+        "{report}"
+    );
+}

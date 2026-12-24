@@ -9,8 +9,8 @@ use quote::ToTokens;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    Attribute, Block, ImplItem, Item, ItemFn, ItemUse, Macro, Meta, MetaList, Signature, Token,
-    TraitItem, UseTree,
+    Attribute, Block, ImplItem, Item, ItemFn, ItemMacro, ItemUse, Macro, Meta, MetaList, Signature,
+    Token, TraitItem, UseTree,
 };
 
 #[derive(Debug, Clone)]
@@ -62,12 +62,14 @@ pub struct Import {
     pub path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Test {
     /// Inline modules and name, such as `tests::reads_a_row`.
     pub path: String,
     /// Attributes, signature and body.
     pub tokens: String,
+    /// All of its text, attributes included.
+    pub range: Range<usize>,
 }
 
 /// `source` must not start with a byte order mark: syn drops it, which shifts every range.
@@ -169,7 +171,9 @@ fn walk(items: &[Item], module: &str, out: &mut FileIndex) {
             }
             Item::Use(u) if !is_cfg_test(&u.attrs) => out.other(module, "use", tokens(u)),
             Item::Use(_) => {}
-            other if is_cfg_test(attrs(other)) => {}
+            other if is_cfg_test(attrs(other)) => {
+                collect_tests(std::slice::from_ref(other), module, out);
+            }
             Item::Const(c) if module.is_empty() => out.items.push(Other {
                 constant: Some((c.ident.to_string(), c.span().byte_range())),
                 ..Other::new(module, &item_label(item), &tokens(c))
@@ -277,20 +281,55 @@ fn imports(tree: &UseTree, prefix: &str, found: &mut Vec<Import>) {
 pub struct Region {
     /// The inline modules around it, such as `parser::`.
     pub module: String,
+    /// The start of the `impl` it is in.
+    pub header: Option<String>,
     pub range: Range<usize>,
+}
+
+impl Region {
+    /// Its code as it can stand at the end of its module.
+    pub fn text(&self, source: &str) -> String {
+        let code = &source[self.range.clone()];
+        match &self.header {
+            Some(header) => format!("\n#[cfg(test)]\n{header} {{\n{code}\n}}\n"),
+            None => format!("\n{code}\n"),
+        }
+    }
 }
 
 pub fn test_regions(source: &str) -> Result<Vec<Region>> {
     fn visit(items: &[Item], module: &str, found: &mut Vec<Region>) {
         for item in items {
-            if is_cfg_test(attrs(item)) {
+            let mut add = |header: Option<String>, range: Range<usize>| {
                 found.push(Region {
                     module: module.to_string(),
-                    range: item.span().byte_range(),
+                    header,
+                    range,
                 });
-            } else if let Item::Mod(m) = item {
-                let inner = m.content.as_ref().map_or(&[][..], |(_, i)| i);
-                visit(inner, &format!("{module}{}::", m.ident), found);
+            };
+            match item {
+                _ if is_cfg_test(attrs(item)) => add(None, item.span().byte_range()),
+                Item::Macro(m) if !macro_tests(m, "").is_empty() => {
+                    add(None, item.span().byte_range());
+                }
+                Item::Mod(m) => {
+                    let inner = m.content.as_ref().map_or(&[][..], |(_, i)| i);
+                    visit(inner, &format!("{module}{}::", m.ident), found);
+                }
+                Item::Impl(i) if i.trait_.is_none() => {
+                    for member in &i.items {
+                        if let ImplItem::Fn(f) = member {
+                            if is_cfg_test(&f.attrs) {
+                                let (generics, bounds) = (&i.generics, &i.generics.where_clause);
+                                let (generics, bounds) = (tokens(generics), tokens(bounds));
+                                let header =
+                                    format!("impl {generics} {} {bounds}", tokens(&i.self_ty));
+                                add(Some(header), f.span().byte_range());
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -325,21 +364,26 @@ pub struct Unit {
     pub tests: Vec<String>,
 }
 
-/// The units of the test code, or of all the code when the `whole` file is for tests.
+/// The units of the test code, macro calls after the tests in them, or of all the code when the `whole` file is for tests.
 pub fn test_units(source: &str, whole: bool) -> Result<Vec<Unit>> {
     fn visit(items: &[Item], prefix: &str, inside: bool, found: &mut Vec<Unit>) {
         for item in items {
             let inside = inside || is_cfg_test(attrs(item));
-            let mut tests = Vec::new();
-            match item {
+            let tests = match item {
                 Item::Mod(m) if m.content.is_some() => {
                     let inner = m.content.as_ref().map_or(&[][..], |(_, i)| i);
                     visit(inner, &format!("{prefix}{}::", m.ident), inside, found);
                     continue;
                 }
-                Item::Fn(f) if is_test(&f.attrs) => tests.push(test(f, prefix)),
-                Item::Macro(m) => tests_in_macro(&m.mac, prefix, &mut tests),
-                _ => {}
+                Item::Fn(f) if is_test(&f.attrs) => vec![test(f, prefix)],
+                Item::Macro(m) => macro_tests(m, prefix),
+                _ => Vec::new(),
+            };
+            if matches!(item, Item::Macro(_)) {
+                found.extend(tests.iter().map(|t| Unit {
+                    range: t.range.clone(),
+                    tests: vec![t.path.clone()],
+                }));
             }
             if inside || !tests.is_empty() {
                 found.push(Unit {
@@ -436,6 +480,7 @@ fn test(f: &ItemFn, module: &str) -> Test {
     Test {
         path: format!("{module}{}", f.sig.ident),
         tokens: tokens(f),
+        range: f.span().byte_range(),
     }
 }
 
@@ -471,6 +516,15 @@ fn collect_tests(items: &[Item], module: &str, out: &mut FileIndex) {
     }
 }
 
+fn macro_tests(item: &ItemMacro, module: &str) -> Vec<Test> {
+    let mut tests = Vec::new();
+    // The rules of a macro may write tests, but they are none.
+    if item.ident.is_none() {
+        tests_in_macro(&item.mac, module, &mut tests);
+    }
+    tests
+}
+
 /// `proptest! { #[test] fn name(..) { .. } }` hides its tests inside macro tokens.
 fn tests_in_macro(call: &Macro, module: &str, tests: &mut Vec<Test>) {
     let trees: Vec<TokenTree> = call.tokens.clone().into_iter().collect();
@@ -494,10 +548,14 @@ fn tests_in_macro(call: &Macro, module: &str, tests: &mut Vec<Test>) {
                     TokenTree::Ident(i) => all && i == "fn",
                     _ => false,
                 };
-                let rest = trees[at + 2..].iter().take_while(|t| !ends(t));
+                let rest: Vec<&TokenTree> =
+                    trees[at + 2..].iter().take_while(|t| !ends(t)).collect();
+                let first = with_attributes(&trees, at);
+                let last = rest.last().map_or(name.span(), |t| t.span());
                 tests.push(Test {
                     path: format!("{module}{name}"),
-                    tokens: rest.map(|t| t.to_string()).collect(),
+                    tokens: rest.iter().map(|t| t.to_string()).collect(),
+                    range: trees[first].span().byte_range().start..last.byte_range().end,
                 });
                 marked = all;
             }
@@ -505,6 +563,17 @@ fn tests_in_macro(call: &Macro, module: &str, tests: &mut Vec<Test>) {
         }
         at += 1;
     }
+}
+
+/// The first token of the attributes right before `at`.
+fn with_attributes(trees: &[TokenTree], mut at: usize) -> usize {
+    while at >= 2
+        && matches!(&trees[at - 1], TokenTree::Group(_))
+        && matches!(&trees[at - 2], TokenTree::Punct(p) if p.as_char() == '#')
+    {
+        at -= 2;
+    }
+    at
 }
 
 /// Matches `#[test]`, `#[tokio::test]`, `#[rstest]`, `#[test_case(..)]` and the like.
@@ -692,6 +761,32 @@ mod tests {
         );
         assert_eq!(units[1].tests, ["p::tests::t"]);
         assert_eq!(&source[module_ends(source).unwrap()["p::"]..][..1], "}");
+    }
+
+    #[test]
+    fn tests_in_a_macro_call_are_units_of_their_own() {
+        let source = "suite! {\n #![x]\n /// Doc.\n #[test]\n fn a() {}\n #[test]\n fn b() {}\n}";
+        let units = test_units(source, false).unwrap();
+        assert_eq!(
+            &source[units[0].range.clone()],
+            "/// Doc.\n #[test]\n fn a() {}"
+        );
+        assert_eq!(&source[units[1].range.clone()], "#[test]\n fn b() {}");
+        assert_eq!(units[2].tests, ["a", "b"]);
+        assert_eq!(test_regions(source).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_test_helper_in_an_impl_can_stand_alone() {
+        let source = "impl<T> X<T> where T: A { fn a() {} #[cfg(test)] fn peek() {} }";
+        let region = &test_regions(source).unwrap()[0];
+        let text = region.text(source);
+        assert!(
+            text.contains("where T : A {") && text.contains("fn peek()"),
+            "{text}"
+        );
+        assert!(syn::parse_file(&text).is_ok());
+        assert!(!text.contains("fn a()"));
     }
 
     #[test]
