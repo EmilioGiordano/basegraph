@@ -2,90 +2,99 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::git;
 
+type Env = Vec<(&'static str, String)>;
+
 pub struct Snapshot {
     repo: PathBuf,
+    /// Written over and cleaned on every use: always a folder of redproof's own.
     pub dir: PathBuf,
-    pub tree: String,
     pub base: String,
+    tree: String,
+    /// New objects go to redproof's folder, never into the user's repository.
+    objects: Env,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct ChangedFile {
-    pub path: String,
+    /// `None` when the change deleted the file.
+    pub path: Option<String>,
+    /// `None` when the change added it.
     pub old_path: Option<String>,
 }
 
 impl Snapshot {
-    /// `dir` is written over: it has to be a checkout that nobody edits.
-    pub fn take(repo: &Path, base: &str, dir: &Path, scratch: &Path) -> Result<Self> {
-        let repo = PathBuf::from(git::run(repo, &["rev-parse", "--show-toplevel"], &[])?.trim());
-        let base = git::run(&repo, &["merge-base", "HEAD", base], &[])?;
-        let index = scratch.join(format!("index-{}", std::process::id()));
-        let own_index = git::run(
-            &repo,
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-            &[],
-        )?;
-        // Starting from a copy reuses its stat cache and leaves the real index alone.
-        if Path::new(own_index.trim()).exists() {
-            std::fs::copy(own_index.trim(), &index).context("copying the git index")?;
+    pub fn take(repo: &Path, base: &str, home: &Path) -> Result<Self> {
+        let ask =
+            |args: &[&str]| -> Result<String> { Ok(git::run(repo, args, &[])?.trim().to_string()) };
+        let absolute = "--path-format=absolute";
+        let repo = PathBuf::from(ask(&["rev-parse", "--show-toplevel"])?);
+        if home.starts_with(&repo) || repo.starts_with(home) {
+            bail!("--home must be a folder apart from the repository");
         }
-        let env = [("GIT_INDEX_FILE", index.to_string_lossy().into_owned())];
-        let written = git::run(&repo, &["add", "-A", "--", "."], &env)
-            .and_then(|_| git::run(&repo, &["write-tree"], &env));
-        let _ = std::fs::remove_file(&index);
+        let base = ask(&["merge-base", "HEAD", base])?;
+        let own_objects = home.join("objects");
+        std::fs::create_dir_all(&own_objects).context("creating the object folder")?;
+        let objects = vec![
+            ("GIT_OBJECT_DIRECTORY", text(&own_objects)),
+            (
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                ask(&["rev-parse", absolute, "--git-path", "objects"])?,
+            ),
+        ];
+        let index = home.join("scratch-index");
+        copy_index(
+            Path::new(&ask(&["rev-parse", absolute, "--git-path", "index"])?),
+            &index,
+        )?;
+        let mut env = objects.clone();
+        env.push(("GIT_INDEX_FILE", text(&index)));
+        git::run(&repo, &["add", "-A", "--", "."], &env)?;
+        let tree = git::run(&repo, &["write-tree"], &env)?.trim().to_string();
         let snapshot = Self {
             repo,
-            dir: dir.to_path_buf(),
-            tree: written?.trim().to_string(),
-            base: base.trim().to_string(),
+            dir: home.join("tree"),
+            base,
+            tree,
+            objects,
         };
-        std::fs::create_dir_all(dir).context("creating the checkout")?;
+        std::fs::create_dir_all(&snapshot.dir).context("creating the checkout")?;
         snapshot.restore()?;
         Ok(snapshot)
     }
 
-    /// Puts every file back as the snapshot has it. Only files that differ are written, so
-    /// cargo rebuilds no more than it has to.
+    /// Puts every file back as the snapshot has it and removes the rest. Only files that
+    /// differ are written, so cargo rebuilds no more than it has to.
     pub fn restore(&self) -> Result<()> {
-        let env = self.checkout_env()?;
-        self.git_in_checkout(&["read-tree", "--reset", "-u", &self.tree], &env)?;
-        self.git_in_checkout(&["checkout", "-q", "--", "."], &env)
-    }
-
-    /// The checkout has its own index and is not registered as a worktree of the repository.
-    fn checkout_env(&self) -> Result<Vec<(&'static str, String)>> {
-        if self.dir.join(".git").exists() {
-            return Ok(Vec::new());
-        }
+        let mut env = self.objects.clone();
         let git_dir = git::run(&self.repo, &["rev-parse", "--absolute-git-dir"], &[])?;
-        let index = self.dir.with_extension("index");
-        Ok(vec![
-            ("GIT_DIR", git_dir.trim().to_string()),
-            ("GIT_WORK_TREE", self.dir.to_string_lossy().into_owned()),
-            ("GIT_INDEX_FILE", index.to_string_lossy().into_owned()),
-        ])
+        env.push(("GIT_DIR", git_dir.trim().to_string()));
+        env.push(("GIT_WORK_TREE", text(&self.dir)));
+        env.push(("GIT_INDEX_FILE", text(&self.dir.with_extension("index"))));
+        // The user's hooks are not meant for this folder.
+        let hooks = format!("core.hooksPath={}", text(&self.dir.with_extension("hooks")));
+        for args in [
+            &["read-tree", "--reset", "-u", &self.tree][..],
+            &["checkout", "-q", "--", "."],
+            &["clean", "-ffdqx"],
+        ] {
+            let args: Vec<&str> = ["-c", &hooks].iter().chain(args).copied().collect();
+            git::run(&self.dir, &args, &env)?;
+        }
+        Ok(())
     }
 
-    fn git_in_checkout(&self, args: &[&str], env: &[(&str, String)]) -> Result<()> {
-        git::run(&self.dir, args, env).map(|_| ())
-    }
-
-    pub fn changed_rust_files(&self) -> Result<Vec<ChangedFile>> {
-        let args = [
-            "diff",
-            "--name-status",
-            "-z",
-            "-M",
-            &self.base,
-            &self.tree,
-            "--",
-            "*.rs",
-        ];
-        Ok(parse_name_status(&git::run(&self.repo, &args, &[])?))
+    pub fn changed_files(&self) -> Result<Vec<ChangedFile>> {
+        let (base, tree) = (self.base.as_str(), self.tree.as_str());
+        let args = ["diff", "--name-status", "-z", "-M", base, tree];
+        Ok(parse_name_status(&git::run(
+            &self.repo,
+            &args,
+            &self.objects,
+        )?))
     }
 
     pub fn base_text(&self, path: &str) -> Result<String> {
@@ -93,30 +102,38 @@ impl Snapshot {
     }
 }
 
+/// A copy keeps git's stat cache, which makes `add` fast, and needs the time of the original:
+/// git trusts entries older than the index.
+fn copy_index(from: &Path, to: &Path) -> Result<()> {
+    if !from.exists() {
+        let _ = std::fs::remove_file(to);
+        return Ok(());
+    }
+    std::fs::copy(from, to).context("copying the git index")?;
+    let time = std::fs::metadata(from).and_then(|m| m.modified());
+    let file = std::fs::File::options().write(true).open(to);
+    file.and_then(|f| f.set_modified(time?))
+        .context("copying the time of the git index")
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 fn parse_name_status(output: &str) -> Vec<ChangedFile> {
-    let mut fields = output.split('\0').filter(|f| !f.is_empty());
+    let mut fields = output
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_string);
     let mut files = Vec::new();
     while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
-        let path = path.to_string();
-        match status.as_bytes()[0] {
-            b'D' => {}
-            b'A' => files.push(ChangedFile {
-                path,
-                old_path: None,
-            }),
-            b'R' | b'C' => {
-                if let Some(new) = fields.next() {
-                    files.push(ChangedFile {
-                        path: new.to_string(),
-                        old_path: Some(path),
-                    });
-                }
-            }
-            _ => files.push(ChangedFile {
-                old_path: Some(path.clone()),
-                path,
-            }),
-        }
+        let (path, old_path) = match status.as_bytes().first() {
+            Some(b'D') => (None, Some(path)),
+            Some(b'A') => (Some(path), None),
+            Some(b'R' | b'C') => (fields.next(), Some(path)),
+            _ => (Some(path.clone()), Some(path)),
+        };
+        files.push(ChangedFile { path, old_path });
     }
     files
 }
@@ -126,18 +143,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn name_status_reads_renames_and_skips_deletions() {
+    fn name_status_reads_every_kind_of_change() {
         let files = parse_name_status("M\0a.rs\0D\0b.rs\0R090\0c.rs\0d.rs\0A\0e.rs\0");
-        let pairs: Vec<(&str, Option<&str>)> = files
+        let pairs: Vec<(Option<&str>, Option<&str>)> = files
             .iter()
-            .map(|f| (f.path.as_str(), f.old_path.as_deref()))
+            .map(|f| (f.path.as_deref(), f.old_path.as_deref()))
             .collect();
         assert_eq!(
             pairs,
             [
-                ("a.rs", Some("a.rs")),
-                ("d.rs", Some("c.rs")),
-                ("e.rs", None)
+                (Some("a.rs"), Some("a.rs")),
+                (None, Some("b.rs")),
+                (Some("d.rs"), Some("c.rs")),
+                (Some("e.rs"), None)
             ]
         );
     }

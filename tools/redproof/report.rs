@@ -8,11 +8,26 @@ use crate::sites::{Fixed, Site};
 pub enum Verdict {
     /// These tests fail once the change is reverted.
     Proven(Vec<String>),
+    /// These tests do not finish once it is reverted.
+    Hangs(Vec<String>),
     /// This many tests run the change and all pass without it.
     Unproven(usize),
     Unreached,
     /// A function that did not exist, run by this many tests.
     NewCode(usize),
+}
+
+/// What a new test does on the old code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestVerdict {
+    Red,
+    Hangs,
+    /// It uses something the change added.
+    NeedsChange,
+    NeverRed,
+    /// It passes with the switches off, and the other changes could not be taken out.
+    Unclear,
+    NotRun,
 }
 
 #[derive(Debug, Default)]
@@ -21,101 +36,125 @@ pub struct Report {
     pub tests_run: usize,
     pub sites: Vec<(Site, Verdict)>,
     pub fixed: Vec<Fixed>,
-    /// New tests that pass with every reversible change reverted.
-    pub never_red: Vec<String>,
-    pub red_new_tests: usize,
+    pub new_tests: Vec<(String, TestVerdict)>,
     /// Tests that fail with nothing reverted, so they prove nothing.
     pub broken: Vec<String>,
-    /// New tests of the diff that no binary listed.
-    pub not_run: Vec<String>,
+    /// Why the old code does not build next to the new tests.
+    pub old_code_error: Option<String>,
 }
 
 impl Report {
+    /// Whether some line needs a look.
     pub fn has_gaps(&self) -> bool {
-        let gap = |v: &Verdict| {
-            matches!(
-                v,
-                Verdict::Unproven(_) | Verdict::Unreached | Verdict::NewCode(0)
-            )
-        };
+        let gap = |v: &Verdict| !matches!(v, Verdict::Proven(_) | Verdict::NewCode(1..));
+        let test_gap = |v: &TestVerdict| !matches!(v, TestVerdict::Red | TestVerdict::NeedsChange);
         self.sites.iter().any(|(_, v)| gap(v))
-            || !self.never_red.is_empty()
+            || self.new_tests.iter().any(|(_, v)| test_gap(v))
             || !self.broken.is_empty()
+            || !self.fixed.is_empty()
     }
 
     pub fn text(&self) -> String {
-        let mut out = String::new();
-        let new_tests = self.never_red.len() + self.red_new_tests;
-        let _ = writeln!(
-            out,
-            "redproof against {}: {} changed functions, {} of {new_tests} new tests fail without the change, {} tests in total",
-            &self.base[..self.base.len().min(9)],
-            self.sites.len(),
-            self.red_new_tests,
-            self.tests_run
-        );
+        let mut out = self.header();
+        let mut line = |tag: &str, subject: &str, note: &str| {
+            let _ = writeln!(out, "{tag:<9} {subject} | {note}");
+        };
         for (site, verdict) in &self.sites {
-            let place = format!(
+            let mut place = format!(
                 "{}:{} {}",
                 site.file, site.function.line, site.function.label
             );
-            let _ = match verdict {
-                Verdict::Proven(by) => writeln!(out, "PROVEN    {place} | {}", by.join(", ")),
-                Verdict::Unproven(n) => {
-                    writeln!(
-                        out,
-                        "UNPROVEN  {place} | {n} tests run it, all pass without the change"
-                    )
-                }
-                Verdict::Unreached => writeln!(out, "UNREACHED {place} | no test runs it"),
-                Verdict::NewCode(0) => {
-                    writeln!(out, "UNREACHED {place} | new, no test runs it")
-                }
-                Verdict::NewCode(n) => writeln!(out, "NEW       {place} | run by {n} tests"),
-            };
+            if !site.with.is_empty() {
+                let _ = write!(place, " (with {})", site.with.join(", "));
+            }
+            match verdict {
+                Verdict::Proven(by) => line("PROVEN", &place, &by.join(", ")),
+                Verdict::Hangs(by) => line(
+                    "TIMEOUT",
+                    &place,
+                    &format!("without the change these do not finish: {}", by.join(", ")),
+                ),
+                Verdict::Unproven(n) => line(
+                    "UNPROVEN",
+                    &place,
+                    &format!("{n} tests run it, all pass without the change"),
+                ),
+                Verdict::Unreached => line("UNREACHED", &place, "no test runs it"),
+                Verdict::NewCode(0) => line("UNREACHED", &place, "new, no test runs it"),
+                Verdict::NewCode(n) => line("NEW", &place, &format!("run by {n} tests")),
+            }
         }
         for fixed in &self.fixed {
-            let _ = writeln!(
-                out,
-                "UNCHECKED {} {} | {}",
-                fixed.file, fixed.label, fixed.reason
-            );
+            let subject = format!("{} {}", fixed.file, fixed.label);
+            line("UNCHECKED", &subject, &fixed.reason);
         }
-        let caveat = if self.fixed.is_empty() {
-            ""
-        } else {
-            " (the UNCHECKED changes stayed in place)"
-        };
-        for test in &self.never_red {
-            let _ = writeln!(
-                out,
-                "NEVER RED {test} | new test, passes without the change{caveat}"
-            );
+        for (test, verdict) in &self.new_tests {
+            match verdict {
+                TestVerdict::Red | TestVerdict::NeedsChange => {}
+                TestVerdict::Hangs => {
+                    line("TIMEOUT", test, "new test, does not finish on the old code")
+                }
+                TestVerdict::NeverRed => {
+                    line("NEVER RED", test, "new test, passes on the old code")
+                }
+                TestVerdict::Unclear => line(
+                    "UNCLEAR",
+                    test,
+                    "new test, passes with the UNCHECKED changes in place",
+                ),
+                TestVerdict::NotRun => line(
+                    "NOT RUN",
+                    test,
+                    "new test, ignored or outside the tested packages",
+                ),
+            }
         }
         for test in &self.broken {
-            let _ = writeln!(out, "BROKEN    {test} | fails with the change in place");
+            line("BROKEN", test, "fails with the change in place");
         }
-        for test in &self.not_run {
-            let _ = writeln!(
-                out,
-                "NOT RUN   {test} | new test, ignored or outside these packages"
-            );
+        if let Some(why) = &self.old_code_error {
+            line("NO BUILD", "old code with the new tests", why);
         }
-        out.push_str(self.legend());
+        self.legend(&mut out);
         out
     }
 
-    /// Only when a verdict could be read as a fault that it is not.
-    fn legend(&self) -> &'static str {
-        let unproven = |(_, v): &(Site, Verdict)| matches!(v, Verdict::Unproven(_));
-        match (
-            self.sites.iter().any(unproven),
-            !self.never_red.is_empty(),
-        ) {
-            (true, true) => "UNPROVEN is expected of refactors and speed-ups, NEVER RED of tests that guard behaviour the change keeps. Otherwise a test is missing. Property tests ran with one seed.\n",
-            (true, false) => "UNPROVEN is expected of refactors and speed-ups. Otherwise a test is missing. Property tests ran with one seed.\n",
-            (false, true) => "NEVER RED is expected of tests that guard behaviour the change keeps. Otherwise the test proves nothing. Property tests ran with one seed.\n",
-            (false, false) => "",
+    fn header(&self) -> String {
+        let count =
+            |wanted: TestVerdict| self.new_tests.iter().filter(|(_, v)| *v == wanted).count();
+        let mut out = format!(
+            "redproof against {}: {} functions to check, {} tests run; {} new tests, {} fail on the old code",
+            &self.base[..self.base.len().min(9)],
+            self.sites.len(),
+            self.tests_run,
+            self.new_tests.len(),
+            count(TestVerdict::Red),
+        );
+        match count(TestVerdict::NeedsChange) {
+            0 => {}
+            n => {
+                let _ = write!(out, ", {n} do not compile on it");
+            }
+        }
+        out.push('\n');
+        out
+    }
+
+    /// Only for verdicts that could be read as a fault that they are not.
+    fn legend(&self, out: &mut String) {
+        if self
+            .sites
+            .iter()
+            .any(|(_, v)| matches!(v, Verdict::Unproven(_)))
+        {
+            out.push_str("UNPROVEN: right for a refactor or a speed-up, else a test is missing.\n");
+        }
+        if self
+            .new_tests
+            .iter()
+            .any(|(_, v)| *v == TestVerdict::NeverRed)
+        {
+            out.push_str("NEVER RED: right for a test that guards what the change keeps, else it proves nothing. Property tests ran one seed.\n");
         }
     }
 }

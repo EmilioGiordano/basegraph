@@ -1,19 +1,66 @@
-//! Tells files that only exist for tests from product code.
+//! Tells files that only exist for tests from product code, and where a file sits in its crate.
 
 use std::path::{Path, PathBuf};
 
-use quote::ToTokens;
 use syn::Item;
 
-/// `path` is relative to `root`.
-pub fn is_test_file(root: &Path, path: &Path) -> bool {
-    let in_test_folder = path.components().any(|c| {
-        matches!(
-            c.as_os_str().to_str(),
-            Some("tests" | "benches" | "examples")
-        )
-    });
-    in_test_folder || declared_for_tests(root, path, 0)
+use crate::functions::is_cfg_test;
+
+/// The nearest folder above `file` with a manifest. Both are relative to `root`.
+pub fn package_dir(root: &Path, file: &str) -> Option<PathBuf> {
+    Path::new(file)
+        .ancestors()
+        .skip(1)
+        .find(|folder| root.join(folder).join("Cargo.toml").exists())
+        .map(Path::to_path_buf)
+}
+
+pub fn is_test_file(root: &Path, file: &str) -> bool {
+    let path = Path::new(file);
+    let inside = package_dir(root, file).and_then(|p| path.strip_prefix(p).ok());
+    let top = inside
+        .and_then(|p| p.components().next())
+        .and_then(|c| c.as_os_str().to_str());
+    matches!(top, Some("tests" | "benches" | "examples")) || declared_for_tests(root, path, 0)
+}
+
+pub fn is_build_script(root: &Path, file: &str) -> bool {
+    package_dir(root, file).is_some_and(|p| p.join("build.rs") == Path::new(file))
+}
+
+/// The module path that the test harness prints for the top of this file, by the usual
+/// layout; a `#[path]` attribute can make it wrong.
+pub fn module_path(root: &Path, file: &str) -> String {
+    let inside = package_dir(root, file)
+        .and_then(|p| Path::new(file).strip_prefix(p).ok())
+        .unwrap_or(Path::new(file));
+    let mut parts: Vec<&str> = inside.iter().filter_map(|p| p.to_str()).collect();
+    let stem = parts
+        .pop()
+        .and_then(|f| f.strip_suffix(".rs"))
+        .unwrap_or("");
+    match parts.first() {
+        Some(&"src") if parts.get(1) == Some(&"bin") => return String::new(),
+        Some(&"src") => {
+            parts.remove(0);
+            if !(matches!(stem, "lib" | "main") && parts.is_empty()) {
+                parts.push(stem);
+            }
+        }
+        // tests/it.rs and tests/it/main.rs are crates of their own.
+        Some(_) if parts.len() == 1 => return String::new(),
+        Some(_) => {
+            parts.drain(..2);
+            if stem != "main" {
+                parts.push(stem);
+            }
+        }
+        None => return String::new(),
+    }
+    if parts.last() == Some(&"mod") {
+        parts.pop();
+    }
+    parts.iter().map(|p| format!("{p}::")).collect()
 }
 
 /// Follows `#[cfg(test)] mod name;` up the module tree.
@@ -62,13 +109,7 @@ fn parents(folder: &Path) -> Vec<PathBuf> {
 fn declaration(text: &str, name: &str) -> Option<bool> {
     let file = syn::parse_file(text).ok()?;
     file.items.iter().find_map(|item| match item {
-        Item::Mod(m) if m.content.is_none() && m.ident == name => Some(m.attrs.iter().any(|a| {
-            a.path().is_ident("cfg")
-                && a.to_token_stream()
-                    .to_string()
-                    .replace(' ', "")
-                    .contains("(test")
-        })),
+        Item::Mod(m) if m.content.is_none() && m.ident == name => Some(is_cfg_test(&m.attrs)),
         _ => None,
     })
 }
@@ -79,18 +120,39 @@ mod tests {
 
     #[test]
     fn declarations_say_who_sees_the_module() {
-        let text = "mod a; #[cfg(test)] mod b; #[cfg(all(test, windows))] mod c;";
+        let text = "mod a; #[cfg(test)] mod b; #[cfg(all(test, windows))] mod c;
+            #[cfg(not(test))] mod d;";
         assert_eq!(declaration(text, "a"), Some(false));
         assert_eq!(declaration(text, "b"), Some(true));
         assert_eq!(declaration(text, "c"), Some(true));
-        assert_eq!(declaration(text, "d"), None);
+        assert_eq!(declaration(text, "d"), Some(false));
+        assert_eq!(declaration(text, "e"), None);
     }
 
     #[test]
-    fn integration_tests_are_test_files() {
-        assert!(is_test_file(
-            Path::new("."),
-            Path::new("crates/a/tests/it.rs")
-        ));
+    fn module_paths_follow_the_usual_layout() {
+        // This repository is a package, so its own root serves.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let paths = [
+            ("src/lib.rs", ""),
+            ("src/a.rs", "a::"),
+            ("src/a/mod.rs", "a::"),
+            ("src/a/lib.rs", "a::lib::"),
+            ("src/bin/tool.rs", ""),
+            ("tests/it.rs", ""),
+            ("tests/it/main.rs", ""),
+            ("tests/it/part.rs", "part::"),
+        ];
+        for (file, expected) in paths {
+            assert_eq!(module_path(root, file), expected, "{file}");
+        }
+    }
+
+    #[test]
+    fn only_the_test_folder_of_a_package_holds_test_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(is_test_file(root, "tests/it.rs"));
+        assert!(!is_test_file(root, "src/examples/loader.rs"));
+        assert!(!is_build_script(root, "src/rebuild.rs"));
     }
 }

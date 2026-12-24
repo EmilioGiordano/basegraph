@@ -17,9 +17,8 @@ pub struct Placed {
     pub lines: Range<usize>,
 }
 
-/// Returns the instrumented source. `sites` all belong to `source`; `revived` is code that
-/// every old body gets to see.
-pub fn instrument(source: &str, sites: &[&Site], revived: &str) -> (String, Vec<Placed>) {
+/// Returns the instrumented source. `sites` all belong to `source`.
+pub fn instrument(source: &str, sites: &[&Site]) -> (String, Vec<Placed>) {
     let mut ordered = sites.to_vec();
     ordered.sort_by_key(|s| s.function.body.start);
     let mut out = String::with_capacity(source.len() * 2);
@@ -30,10 +29,8 @@ pub fn instrument(source: &str, sites: &[&Site], revived: &str) -> (String, Vec<
         out.push_str(&source[from..body.start]);
         let first = line_count(&out);
         let old = match &site.old {
-            Old::Body(text) => format!("{{ {revived}{text} }}"),
-            Old::Missing => {
-                "{ ::std::panic!(\"redproof: this function did not exist\") }".to_string()
-            }
+            Old::Body(text) => text.as_str(),
+            Old::Missing => "{ ::std::panic!(\"redproof: this function did not exist\") }",
         };
         // The current body goes first so that its line numbers stay true.
         out.push_str(&format!(
@@ -79,8 +76,7 @@ mod tests {
         let mut changes = Changes::default();
         let before = index(old).unwrap();
         changes.add_file("a.rs", Some((&before, old)), &index(new).unwrap());
-        let revived = changes.revived.get("a.rs").map_or("", String::as_str);
-        instrument(new, &changes.sites.iter().collect::<Vec<_>>(), revived)
+        instrument(new, &changes.sites.iter().collect::<Vec<_>>())
     }
 
     #[test]
@@ -99,6 +95,6 @@ mod tests {
     #[test]
     fn untouched_source_stays_byte_for_byte() {
         let source = "fn a() {}\r\n// ñ\r\n";
-        assert_eq!(instrument(source, &[], "").0, source);
+        assert_eq!(instrument(source, &[]).0, source);
     }
 }

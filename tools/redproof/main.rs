@@ -9,7 +9,9 @@ mod functions;
 mod git;
 mod instrument;
 mod judge;
+mod old_code;
 mod report;
+mod revive;
 mod runner;
 mod sites;
 mod snapshot;
@@ -26,7 +28,7 @@ use build::{Build, CompileError, TestBinary};
 use instrument::Placed;
 use runner::Runner;
 use sites::{Changes, Site};
-use snapshot::Snapshot;
+use snapshot::{ChangedFile, Snapshot};
 
 #[derive(Parser)]
 #[command(
@@ -44,17 +46,11 @@ struct Cli {
     #[arg(short, long = "package")]
     packages: Vec<String>,
     /// Folder of the Cargo workspace inside the repository.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = ".")]
     cargo_dir: PathBuf,
     /// Folder for the checkout, the build and scratch files.
     #[arg(long, env = "REDPROOF_HOME")]
     home: Option<PathBuf>,
-    /// Use this existing checkout. Its files are overwritten.
-    #[arg(long)]
-    checkout: Option<PathBuf>,
-    /// Reuse this target directory.
-    #[arg(long)]
-    target_dir: Option<PathBuf>,
     /// Build jobs for cargo.
     #[arg(short, long)]
     jobs: Option<usize>,
@@ -64,6 +60,9 @@ struct Cli {
     /// Seconds one test may take with the change in place.
     #[arg(long, default_value_t = 300)]
     timeout: u64,
+    /// Seconds one test gets at least without the change, before it counts as hanging.
+    #[arg(long, default_value_t = 20)]
+    least_timeout: u64,
     /// Print where the time went to stderr.
     #[arg(long)]
     timings: bool,
@@ -90,118 +89,157 @@ fn run(cli: &Cli) -> Result<report::Report> {
     // Held until the end: a second run in the same folder would swap files under this build.
     let lock = std::fs::File::create(home.join("lock")).context("creating the lock file")?;
     lock.lock().context("waiting for another redproof")?;
-    let checkout = cli.checkout.clone().unwrap_or_else(|| home.join("tree"));
-    let target = cli
-        .target_dir
-        .clone()
-        .unwrap_or_else(|| home.join("target"));
 
     let mut clock = Clock::new(cli.timings);
-    let snapshot = Snapshot::take(&repo, &cli.base, &checkout, &scratch)?;
-    let mut diff = read_diff(&snapshot)?;
-    if diff.changes.sites.is_empty() && diff.changes.new_tests.is_empty() {
+    let snapshot = Snapshot::take(&repo, &cli.base, &home)?;
+    let files = snapshot.changed_files()?;
+    let mut changes = read_changes(&snapshot, &files)?;
+    clock.lap("snapshot and diff");
+    if changes.sites.is_empty() && changes.new_tests.is_empty() {
         return Ok(report::Report {
             base: snapshot.base,
-            fixed: diff.changes.fixed,
+            fixed: changes.fixed,
             ..Default::default()
         });
     }
-    clock.lap("snapshot and diff");
 
     let cargo_dir = snapshot.dir.join(&cli.cargo_dir);
     let packages = if cli.packages.is_empty() {
-        touched_packages(&snapshot.dir, &cargo_dir, &diff.files)?
+        touched_packages(&snapshot.dir, &cargo_dir, &files)?
     } else {
         cli.packages.clone()
     };
-    let built = build_instrumented(&snapshot, &mut diff, |dir| {
-        build::build_tests(dir, &cargo_dir, &target, &packages, cli.jobs)
-    });
-    // The checkout never keeps instrumented files, whatever happened to the build.
+    let target = home.join("target");
+    let build = || build::build_tests(&snapshot.dir, &cargo_dir, &target, &packages, cli.jobs);
+    let built = build_instrumented(&snapshot, &mut changes, build);
     snapshot.restore()?;
-    let binaries = built?;
-    clock.lap("build");
-
     let runner = Runner {
-        binaries,
+        binaries: built?,
         threads: cli.test_threads.max(1),
         scratch,
         first_timeout: Duration::from_secs(cli.timeout),
+        least_timeout: Duration::from_secs(cli.least_timeout),
     };
-    judge::judge(&runner, diff.changes, snapshot.base, &mut clock)
+    clock.lap("build");
+
+    let base = snapshot.base.clone();
+    let report = judge::judge(
+        &runner,
+        &snapshot.dir,
+        changes,
+        base,
+        &mut clock,
+        |new_tests| {
+            let rust: Vec<ChangedFile> = files.into_iter().filter(is_rust).collect();
+            let old = old_code::build(&snapshot, &rust, new_tests, build);
+            snapshot.restore()?;
+            old
+        },
+    );
+    snapshot.restore()?;
+    report
 }
 
-struct Diff {
-    changes: Changes,
-    /// Every changed Rust file, tests included.
-    files: Vec<String>,
+fn is_rust(file: &ChangedFile) -> bool {
+    let name = file.path.as_ref().or(file.old_path.as_ref());
+    name.is_some_and(|n| n.ends_with(".rs"))
 }
 
-fn read_diff(snapshot: &Snapshot) -> Result<Diff> {
-    let mut diff = Diff {
-        changes: Changes::default(),
-        files: Vec::new(),
-    };
-    for file in snapshot.changed_rust_files()? {
-        let new_text = read_source(&snapshot.dir.join(&file.path))?;
+fn read_changes(snapshot: &Snapshot, files: &[ChangedFile]) -> Result<Changes> {
+    let mut changes = Changes::default();
+    let mut others = Vec::new();
+    for file in files {
         let old_text = match &file.old_path {
-            Some(path) => Some(without_bom(snapshot.base_text(path)?).replace("\r\n", "\n")),
-            None => None,
-        };
-        let new = match functions::index(&new_text) {
-            Ok(index) => index,
-            Err(error) => {
-                diff.changes
-                    .fix(&file.path, "whole file", &error.to_string());
-                continue;
-            }
+            Some(path) if is_rust(file) => Some(old_source(snapshot, path)?),
+            _ => None,
         };
         let old = old_text
             .as_deref()
             .and_then(|text| Some((functions::index(text).ok()?, text)));
-        if test_files::is_test_file(&snapshot.dir, Path::new(&file.path)) {
-            let empty = functions::FileIndex::default();
-            diff.changes
-                .add_tests(old.as_ref().map_or(&empty, |(i, _)| i), &new);
-        } else if file.path.ends_with("build.rs") {
-            diff.changes
-                .fix(&file.path, "build script", "runs at build time");
-        } else {
-            diff.changes
-                .add_file(&file.path, old.as_ref().map(|(i, t)| (i, *t)), &new);
+        let Some(path) = &file.path else {
+            let old_path = file.old_path.as_deref().unwrap_or_default();
+            if is_rust(file) && !test_files::is_test_file(&snapshot.dir, old_path) {
+                changes.fix(old_path, "whole file", "file removed");
+            }
+            continue;
+        };
+        let for_tests = test_files::is_test_file(&snapshot.dir, path);
+        if !is_rust(file) {
+            if !for_tests && matters_to_tests(path) {
+                others.push(path.as_str());
+            }
+            continue;
         }
-        diff.files.push(file.path);
+        if test_files::is_build_script(&snapshot.dir, path) {
+            changes.fix(path, "build script", "runs at build time");
+            continue;
+        }
+        let new = match functions::index(&read_source(&snapshot.dir.join(path))?) {
+            Ok(index) => index,
+            Err(error) => {
+                changes.fix(path, "whole file", &error.to_string());
+                continue;
+            }
+        };
+        if for_tests {
+            let empty = functions::FileIndex::default();
+            changes.add_tests(path, old.as_ref().map_or(&empty, |(i, _)| i), &new);
+        } else {
+            changes.add_file(path, old.as_ref().map(|(i, t)| (i, *t)), &new);
+        }
     }
-    Ok(diff)
+    for path in others {
+        changes.fix(path, "whole file", "not Rust, stays in every build");
+    }
+    Ok(changes)
+}
+
+/// Text for people and settings of tools cannot turn a test red.
+fn matters_to_tests(path: &str) -> bool {
+    let hidden = path.starts_with('.') || path.contains("/.");
+    let extension = Path::new(path).extension().and_then(|e| e.to_str());
+    !hidden
+        && !matches!(
+            extension,
+            Some("md" | "lock" | "yml" | "yaml" | "sh" | "ps1")
+        )
 }
 
 /// Builds until it compiles, leaving out the changes whose old body no longer fits.
 fn build_instrumented(
     snapshot: &Snapshot,
-    diff: &mut Diff,
-    build: impl Fn(&Path) -> Result<Build>,
+    changes: &mut Changes,
+    build: impl Fn() -> Result<Build>,
 ) -> Result<Vec<TestBinary>> {
     loop {
         snapshot.restore()?;
-        let placed = write_instrumented(&snapshot.dir, &diff.changes)?;
-        let errors = match build(&snapshot.dir)? {
-            Build::Ready(binaries) => return Ok(binaries),
+        let placed = write_instrumented(&snapshot.dir, &changes.sites)?;
+        let errors = match build()? {
+            Build::Ready(binaries) => {
+                changes.settle();
+                return Ok(binaries);
+            }
             Build::Failed(errors) => errors,
         };
-        let guilty = guilty_sites(&errors, &placed);
-        if guilty.is_empty() {
+        if changes.sites.is_empty() {
             let texts: Vec<&str> = errors.iter().map(|e| e.text.as_str()).collect();
             bail!("the change itself does not compile:\n{}", texts.join("\n"));
         }
-        let sites = std::mem::take(&mut diff.changes.sites);
-        for site in sites {
+        let mut guilty = guilty_sites(&errors, &placed);
+        if guilty.is_empty() {
+            // An old body can break code elsewhere, as an async one that is no longer Send
+            // does. Without any switch the build tells whether the change itself is at fault.
+            let why = errors.first().map(|e| e.text.clone()).unwrap_or_default();
+            guilty = changes.sites.iter().map(|s| (s.id, why.clone())).collect();
+        }
+        for site in std::mem::take(&mut changes.sites) {
             match guilty.get(&site.id) {
-                Some(why) => diff.changes.fix(
+                Some(why) => changes.fix(
                     &site.file,
                     &site.function.label,
-                    &format!("the old body does not compile alone: {why}"),
+                    &format!("the old body does not compile here: {why}"),
                 ),
-                None => diff.changes.sites.push(site),
+                None => changes.sites.push(site),
             }
         }
     }
@@ -209,16 +247,15 @@ fn build_instrumented(
 
 type PlacedFiles = BTreeMap<PathBuf, Vec<Placed>>;
 
-fn write_instrumented(dir: &Path, changes: &Changes) -> Result<PlacedFiles> {
+fn write_instrumented(dir: &Path, sites: &[Site]) -> Result<PlacedFiles> {
     let mut by_file: BTreeMap<&str, Vec<&Site>> = BTreeMap::new();
-    for site in &changes.sites {
+    for site in sites {
         by_file.entry(&site.file).or_default().push(site);
     }
     let mut placed = PlacedFiles::new();
     for (file, sites) in by_file {
         let path = dir.join(file);
-        let revived = changes.revived.get(file).map_or("", String::as_str);
-        let (text, places) = instrument::instrument(&read_source(&path)?, &sites, revived);
+        let (text, places) = instrument::instrument(&read_source(&path)?, &sites);
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
         placed.insert(path, places);
     }
@@ -247,16 +284,17 @@ fn guilty_sites(errors: &[CompileError], placed: &PlacedFiles) -> BTreeMap<usize
     guilty
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-fn touched_packages(dir: &Path, cargo_dir: &Path, files: &[String]) -> Result<Vec<String>> {
+fn touched_packages(dir: &Path, cargo_dir: &Path, files: &[ChangedFile]) -> Result<Vec<String>> {
     let packages = build::workspace_packages(cargo_dir)?;
     let names: BTreeSet<String> = files
         .iter()
+        .filter(|f| is_rust(f))
         .filter_map(|file| {
-            let path = dir.join(file);
+            let path = dir.join(file.path.as_ref().or(file.old_path.as_ref())?);
             packages
                 .iter()
                 .filter(|p| path.starts_with(&p.dir))
@@ -271,10 +309,18 @@ fn touched_packages(dir: &Path, cargo_dir: &Path, files: &[String]) -> Result<Ve
 }
 
 /// With LF line ends, as git stores them: a string over two lines must not look changed.
-fn read_source(path: &Path) -> Result<String> {
+pub fn read_source(path: &Path) -> Result<String> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(without_bom(text).replace("\r\n", "\n"))
+    Ok(plain_source(text))
+}
+
+pub fn old_source(snapshot: &Snapshot, path: &str) -> Result<String> {
+    Ok(plain_source(snapshot.base_text(path)?))
+}
+
+fn plain_source(text: String) -> String {
+    without_bom(text).replace("\r\n", "\n")
 }
 
 fn without_bom(text: String) -> String {
@@ -284,15 +330,19 @@ fn without_bom(text: String) -> String {
     }
 }
 
-/// One folder per repository path, outside of it: builds inside a synced folder are slow.
+/// One folder for all the worktrees of a repository, so that they share the build. It is
+/// outside of it: builds inside a synced folder are slow.
 fn default_home(repo: &Path) -> Result<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))
         .context("no cache folder: pass --home")?;
-    let name: String = repo
-        .to_string_lossy()
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = git::run(repo, &args, &[])?;
+    let name: String = common
+        .trim()
+        .trim_end_matches("/.git")
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '-' })
         .collect();

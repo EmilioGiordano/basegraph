@@ -5,8 +5,11 @@ use std::ops::Range;
 use anyhow::{Context, Result};
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Attribute, Block, ImplItem, Item, Signature, TraitItem};
+use syn::{
+    Attribute, Block, ImplItem, Item, ItemFn, Meta, MetaList, Signature, Token, TraitItem, UseTree,
+};
 
 #[derive(Debug, Clone)]
 pub struct Function {
@@ -20,6 +23,8 @@ pub struct Function {
     pub body: Range<usize>,
     pub line: usize,
     pub is_const: bool,
+    /// Attributes other than `cfg`, which is part of the key.
+    pub attributes: String,
     /// A function outside any impl or trait, at the top of its file, with its whole text.
     pub free: Option<Range<usize>>,
 }
@@ -28,15 +33,33 @@ pub struct Function {
 pub struct FileIndex {
     pub functions: Vec<Function>,
     pub tests: Vec<Test>,
-    /// Non-function items outside tests as (label, tokens).
-    pub items: Vec<(String, String)>,
-    /// Imports at the top of the file as (tokens, range).
-    pub imports: Vec<(String, Range<usize>)>,
+    /// Non-function items outside tests.
+    pub items: Vec<Other>,
+    /// Imports at the top of the file.
+    pub imports: Vec<Import>,
+}
+
+#[derive(Debug)]
+pub struct Other {
+    pub label: String,
+    pub tokens: String,
+    /// Name and text of a `const` at the top of its file.
+    pub constant: Option<(String, Range<usize>)>,
+}
+
+/// One imported name, whatever the grouping of its `use`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Import {
+    /// `*` for a glob.
+    pub name: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Test {
-    pub name: String,
+    /// Inline modules and name, such as `tests::reads_a_row`.
+    pub path: String,
+    /// Attributes, signature and body.
     pub tokens: String,
 }
 
@@ -44,6 +67,9 @@ pub struct Test {
 pub fn index(source: &str) -> Result<FileIndex> {
     let file = syn::parse_file(source).context("not parseable as Rust")?;
     let mut out = FileIndex::default();
+    if !file.attrs.is_empty() {
+        out.other("file attributes".to_string(), attribute_tokens(&file.attrs));
+    }
     walk(&file.items, "", &mut out);
     Ok(out)
 }
@@ -51,10 +77,7 @@ pub fn index(source: &str) -> Result<FileIndex> {
 fn walk(items: &[Item], module: &str, out: &mut FileIndex) {
     for item in items {
         match item {
-            Item::Fn(f) if is_test(&f.attrs) => out.tests.push(Test {
-                name: f.sig.ident.to_string(),
-                tokens: tokens(&f.block),
-            }),
+            Item::Fn(f) if is_test(&f.attrs) => out.tests.push(test(f, module)),
             Item::Fn(f) => {
                 push_method(out, module, "", "", &f.attrs, &f.sig, &f.block);
                 if let Some(function) = out.functions.last_mut() {
@@ -65,11 +88,11 @@ fn walk(items: &[Item], module: &str, out: &mut FileIndex) {
             }
             Item::Mod(m) => {
                 let Some((_, inner)) = &m.content else {
-                    out.items.push((format!("mod {}", m.ident), tokens(m)));
+                    out.other(format!("mod {}", m.ident), tokens(m));
                     continue;
                 };
                 if is_cfg_test(&m.attrs) {
-                    collect_tests(inner, &mut out.tests);
+                    collect_tests(inner, &format!("{module}{}::", m.ident), &mut out.tests);
                 } else {
                     walk(inner, &format!("{module}{}::", m.ident), out);
                 }
@@ -83,12 +106,16 @@ fn walk(items: &[Item], module: &str, out: &mut FileIndex) {
                     trait_name.unwrap_or_default(),
                     tokens(&i.generics.where_clause)
                 );
+                let own = attribute_tokens(&i.attrs);
+                if !own.is_empty() {
+                    out.other(format!("impl {target} attributes"), own);
+                }
                 for member in &i.items {
                     match member {
                         ImplItem::Fn(f) => {
                             push_method(out, module, &header, &target, &f.attrs, &f.sig, &f.block)
                         }
-                        other => out.items.push((format!("impl {target}"), tokens(other))),
+                        other => out.other(format!("impl {target}"), tokens(other)),
                     }
                 }
             }
@@ -100,25 +127,115 @@ fn walk(items: &[Item], module: &str, out: &mut FileIndex) {
                                 let owner = t.ident.to_string();
                                 push_method(out, module, &owner, &owner, &f.attrs, &f.sig, block)
                             }
-                            None => out
-                                .items
-                                .push((format!("trait {}", t.ident), tokens(&f.sig))),
+                            None => out.other(format!("trait {}", t.ident), tokens(&f.sig)),
                         },
-                        other => out
-                            .items
-                            .push((format!("trait {}", t.ident), tokens(other))),
+                        other => out.other(format!("trait {}", t.ident), tokens(other)),
                     }
                 }
             }
-            Item::Macro(m) if m.ident.is_none() => tests_in_macro(&m.mac.tokens, &mut out.tests),
-            Item::Use(u) if module.is_empty() && !is_cfg_test(&u.attrs) => {
-                out.imports.push((tokens(&u.tree), u.span().byte_range()))
+            Item::Macro(m) if m.ident.is_none() && !is_cfg_test(&m.attrs) => {
+                let before = out.tests.len();
+                tests_in_macro(&m.mac.tokens, module, &mut out.tests);
+                if out.tests.len() == before {
+                    // Functions in here, as in `cfg_if!`, are out of reach for a switch.
+                    out.other(format!("{}! call", tokens(&m.mac.path)), tokens(m));
+                }
             }
+            Item::Use(u) if module.is_empty() && !is_cfg_test(&u.attrs) => {
+                let root = if u.leading_colon.is_some() { "::" } else { "" };
+                imports(&u.tree, root, &mut out.imports);
+            }
+            Item::Use(u) if !is_cfg_test(&u.attrs) => out.other("use".to_string(), tokens(u)),
             Item::Use(_) => {}
             other if is_cfg_test(attrs(other)) => {}
-            other => out.items.push((item_label(other), tokens(other))),
+            Item::Const(c) if module.is_empty() => out.items.push(Other {
+                label: item_label(item),
+                tokens: tokens(c),
+                constant: Some((c.ident.to_string(), c.span().byte_range())),
+            }),
+            other => out.other(item_label(other), tokens(other)),
         }
     }
+}
+
+impl FileIndex {
+    fn other(&mut self, label: String, tokens: String) {
+        self.items.push(Other {
+            label,
+            tokens,
+            constant: None,
+        });
+    }
+}
+
+fn imports(tree: &UseTree, prefix: &str, found: &mut Vec<Import>) {
+    let mut add = |name: String, path: String| found.push(Import { name, path });
+    match tree {
+        UseTree::Path(path) => {
+            let whole = format!("{prefix}{}", path.ident);
+            // `use a::b::{self, c}` brings in `b` too.
+            if let UseTree::Group(group) = &*path.tree {
+                let is_self = |t: &UseTree| matches!(t, UseTree::Name(n) if n.ident == "self");
+                if group.items.iter().any(is_self) {
+                    add(path.ident.to_string(), whole.clone());
+                }
+            }
+            imports(&path.tree, &format!("{whole}::"), found);
+        }
+        UseTree::Name(name) if name.ident == "self" => {}
+        UseTree::Name(name) => add(name.ident.to_string(), format!("{prefix}{}", name.ident)),
+        UseTree::Rename(r) if r.ident == "self" => add(
+            r.rename.to_string(),
+            prefix.trim_end_matches(':').to_string(),
+        ),
+        UseTree::Rename(r) => add(r.rename.to_string(), format!("{prefix}{}", r.ident)),
+        UseTree::Glob(_) => add("*".to_string(), format!("{prefix}*")),
+        UseTree::Group(group) => {
+            for inner in &group.items {
+                imports(inner, prefix, found);
+            }
+        }
+    }
+}
+
+/// Everything at the top of a file that only tests compile.
+pub fn test_regions(source: &str) -> Result<Vec<Range<usize>>> {
+    let file = syn::parse_file(source).context("not parseable as Rust")?;
+    let only_tests = file.items.iter().filter(|item| match item {
+        Item::Fn(i) => is_cfg_test(&i.attrs),
+        Item::Mod(i) => is_cfg_test(&i.attrs),
+        Item::Use(i) => is_cfg_test(&i.attrs),
+        other => is_cfg_test(attrs(other)),
+    });
+    Ok(only_tests.map(|item| item.span().byte_range()).collect())
+}
+
+/// Every test with the text to take out to be rid of it, which for tests in a macro is the
+/// whole macro call.
+pub fn test_ranges(source: &str) -> Result<Vec<(String, Range<usize>)>> {
+    fn visit(items: &[Item], prefix: &str, found: &mut Vec<(String, Range<usize>)>) {
+        for item in items {
+            match item {
+                Item::Fn(f) if is_test(&f.attrs) => {
+                    found.push((test(f, prefix).path, f.span().byte_range()));
+                }
+                Item::Mod(m) => {
+                    let inner = m.content.as_ref().map_or(&[][..], |(_, i)| i);
+                    visit(inner, &format!("{prefix}{}::", m.ident), found);
+                }
+                Item::Macro(m) => {
+                    let mut tests = Vec::new();
+                    tests_in_macro(&m.mac.tokens, prefix, &mut tests);
+                    found.extend(tests.into_iter().map(|t| (t.path, m.span().byte_range())));
+                }
+                _ => {}
+            }
+        }
+    }
+    let file = syn::parse_file(source).context("not parseable as Rust")?;
+    let mut found = Vec::new();
+    visit(&file.items, "", &mut found);
+    Ok(found)
 }
 
 fn push_method(
@@ -153,30 +270,41 @@ fn push_method(
         body: block.span().byte_range(),
         line: sig.ident.span().start().line,
         is_const: sig.constness.is_some(),
+        attributes: attribute_tokens(attrs),
         free: None,
     });
 }
 
-fn collect_tests(items: &[Item], tests: &mut Vec<Test>) {
+fn test(f: &ItemFn, module: &str) -> Test {
+    Test {
+        path: format!("{module}{}", f.sig.ident),
+        tokens: tokens(f),
+    }
+}
+
+/// Attributes that can change behaviour, without the `cfg`s.
+fn attribute_tokens(attrs: &[Attribute]) -> String {
+    let kept = attrs.iter().filter(|a| !a.path().is_ident("cfg"));
+    kept.map(tokens).collect::<Vec<_>>().concat()
+}
+
+fn collect_tests(items: &[Item], module: &str, tests: &mut Vec<Test>) {
     for item in items {
         match item {
-            Item::Fn(f) if is_test(&f.attrs) => tests.push(Test {
-                name: f.sig.ident.to_string(),
-                tokens: tokens(&f.block),
-            }),
+            Item::Fn(f) if is_test(&f.attrs) => tests.push(test(f, module)),
             Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
-                    collect_tests(inner, tests);
+                    collect_tests(inner, &format!("{module}{}::", m.ident), tests);
                 }
             }
-            Item::Macro(m) => tests_in_macro(&m.mac.tokens, tests),
+            Item::Macro(m) => tests_in_macro(&m.mac.tokens, module, tests),
             _ => {}
         }
     }
 }
 
 /// `proptest! { #[test] fn name(..) { .. } }` hides its tests inside macro tokens.
-fn tests_in_macro(stream: &TokenStream, tests: &mut Vec<Test>) {
+fn tests_in_macro(stream: &TokenStream, module: &str, tests: &mut Vec<Test>) {
     let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
     let mut marked = false;
     let mut at = 0;
@@ -191,7 +319,7 @@ fn tests_in_macro(stream: &TokenStream, tests: &mut Vec<Test>) {
                     .iter()
                     .take_while(|t| !matches!(t, TokenTree::Punct(p) if p.as_char() == '#'));
                 tests.push(Test {
-                    name: name.to_string(),
+                    path: format!("{module}{name}"),
                     tokens: rest.map(|t| t.to_string()).collect(),
                 });
                 marked = false;
@@ -202,22 +330,39 @@ fn tests_in_macro(stream: &TokenStream, tests: &mut Vec<Test>) {
     }
 }
 
-/// Matches `#[test]`, `#[tokio::test]`, `#[gpui::test]` and the like.
+/// Matches `#[test]`, `#[tokio::test]`, `#[rstest]`, `#[test_case(..)]` and the like.
 fn is_test(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
         a.path()
             .segments
             .last()
-            .is_some_and(|s| s.ident == "test" || s.ident == "test_case")
+            .is_some_and(|s| s.ident.to_string().contains("test") || s.ident == "quickcheck")
     })
 }
 
-fn is_cfg_test(attrs: &[Attribute]) -> bool {
+pub fn is_cfg_test(attrs: &[Attribute]) -> bool {
     is_test(attrs)
         || attrs.iter().any(|a| {
-            let text = tokens(a).replace(' ', "");
-            a.path().is_ident("cfg") && (text == "#[cfg(test)]" || text.contains("all(test,"))
+            a.path().is_ident("cfg") && a.parse_args::<Meta>().is_ok_and(|m| needs_test(&m))
         })
+}
+
+/// Whether a `cfg` predicate only holds in test builds: `any(test, unix)` does not.
+fn needs_test(predicate: &Meta) -> bool {
+    let inner = |list: &MetaList| {
+        list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .map(|p| p.iter().map(needs_test).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    match predicate {
+        Meta::Path(path) => path.is_ident("test"),
+        Meta::List(list) if list.path.is_ident("all") => inner(list).contains(&true),
+        Meta::List(list) if list.path.is_ident("any") => {
+            let parts = inner(list);
+            !parts.is_empty() && !parts.contains(&false)
+        }
+        _ => false,
+    }
 }
 
 fn attrs(item: &Item) -> &[Attribute] {
@@ -300,8 +445,8 @@ mod tests {
             #[cfg(test)] mod tests { fn helper() {} #[test] fn v() {}
             proptest! { #[test] fn w(x in 0..3) { check(x) } } }";
         let found = index(source).unwrap();
-        let names: Vec<&str> = found.tests.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["t", "u", "v", "w"]);
+        let names: Vec<&str> = found.tests.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(names, ["t", "u", "tests::v", "tests::w"]);
         assert!(found.functions.is_empty());
     }
 
@@ -310,6 +455,54 @@ mod tests {
         let one = index("fn a() { /* x */ let b = 1; }").unwrap();
         let two = index("/// Doc.\nfn a() {\n    // y\n    let b = 1;\n}").unwrap();
         assert_eq!(one.functions[0].body_tokens, two.functions[0].body_tokens);
+    }
+
+    #[test]
+    fn imports_know_the_names_they_bring_in() {
+        let found = index("use a::{self, b::{C, d as e, self as g}, f::*}; use ::h;").unwrap();
+        let pairs: Vec<(&str, &str)> = found
+            .imports
+            .iter()
+            .map(|i| (i.name.as_str(), i.path.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("a", "a"),
+                ("C", "a::b::C"),
+                ("e", "a::b::d"),
+                ("g", "a::b"),
+                ("*", "a::f::*"),
+                ("h", "::h")
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_cfg_that_needs_test_marks_test_code() {
+        let test_only = |cfg: &str| {
+            let found = index(&format!("#[cfg({cfg})] fn a() {{}}")).unwrap();
+            found.functions.is_empty()
+        };
+        assert!(test_only("test") && test_only("all(windows, test)"));
+        assert!(!test_only("not(test)") && !test_only("any(test, unix)"));
+    }
+
+    #[test]
+    fn code_inside_a_macro_call_is_an_item() {
+        let found = index("cfg_if! { if #[cfg(unix)] { fn a() {} } }").unwrap();
+        assert_eq!(found.items[0].label, "cfg_if! call");
+    }
+
+    #[test]
+    fn test_code_is_found_by_range() {
+        let source = "fn a() {}\n#[cfg(test)]\nmod tests { #[test] fn t() {} }\n#[test] fn u() {}";
+        let regions = test_regions(source).unwrap();
+        assert!(source[regions[0].clone()].starts_with("#[cfg(test)]"));
+        assert_eq!(regions.len(), 2);
+        let tests = test_ranges(source).unwrap();
+        assert_eq!(&source[tests[0].1.clone()], "#[test] fn t() {}");
+        assert_eq!(tests[1].0, "u");
     }
 
     #[test]

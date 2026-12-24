@@ -51,7 +51,7 @@ impl Repo {
     fn redproof(&self) -> Output {
         Command::new(env!("CARGO_BIN_EXE_redproof"))
             .arg(self.root())
-            .args(["--base", "HEAD", "--timeout", "60", "--home"])
+            .args(["--base", "HEAD", "--least-timeout", "2", "--home"])
             .arg(self.0.join("home"))
             .output()
             .expect("redproof")
@@ -84,7 +84,7 @@ pub struct Counter(pub i32);
 pub fn proven(x: i32) -> i32 { x }
 pub fn unproven(x: i32) -> i32 { x / 1 }
 pub fn unreached() -> i32 { 1 }
-pub fn endless(n: u32) -> u32 { let mut i = 0; while i != n { i += 2; } i }
+pub fn endless(n: u32) -> u32 { let mut i = 0; while i != n { i = (i + 2) % 8; } i }
 fn gone() -> i32 { 7 }
 pub fn calls_gone() -> i32 { gone() }
 pub fn not_alone(c: &Counter) -> i32 { c.gone_too() }
@@ -134,12 +134,13 @@ fn every_change_gets_its_verdict() {
     assert!(line(&report, " proven ").starts_with("PROVEN"));
     assert!(line(&report, " proven ").contains("proven_adds_one"));
     assert!(line(&report, " Counter::bump ").starts_with("PROVEN"));
-    assert!(line(&report, " endless ").starts_with("PROVEN"));
+    assert!(line(&report, " endless ").starts_with("TIMEOUT"));
     assert!(line(&report, " unproven ").starts_with("UNPROVEN"));
     assert!(line(&report, " unreached ").starts_with("UNREACHED"));
     assert!(line(&report, " added ").starts_with("NEW"));
     assert!(line(&report, " signature ").starts_with("UNCHECKED"));
     assert!(line(&report, " calls_gone ").starts_with("PROVEN"));
+    assert!(line(&report, " calls_gone ").contains("(with gone)"));
     assert!(line(&report, " not_alone |").starts_with("UNCHECKED"));
     assert!(report.contains("NEVER RED unproven_keeps_small_values"));
     assert!(line(&report, "NOT RUN").contains("skipped"));
@@ -180,4 +181,121 @@ fn a_change_that_does_not_compile_is_an_error() {
         "{}",
         text(&output)
     );
+}
+
+#[test]
+fn what_no_switch_can_revert_is_checked_on_the_old_code() {
+    let repo = Repo::new("old_code");
+    repo.write("src/lib.rs", "pub mod calc;\npub mod user;\n");
+    repo.write(
+        "src/calc.rs",
+        "pub struct Rate { pub percent: u32 }\nimpl Rate { pub fn of(&self, x: u32) -> u32 { x * self.percent } }\n",
+    );
+    repo.write(
+        "src/user.rs",
+        "use crate::calc::Rate;\npub fn price(x: u32) -> u32 { Rate { percent: 2 }.of(x) }\n",
+    );
+    repo.commit();
+    // The field changes its type, so the old body of `price` cannot live next to it.
+    repo.write(
+        "src/calc.rs",
+        "pub struct Rate { pub percent: Option<u32> }\nimpl Rate { pub fn of(&self, x: u32) -> u32 { x * self.percent.unwrap_or(1) } }\n",
+    );
+    repo.write(
+        "src/user.rs",
+        "use crate::calc::Rate;\npub fn price(x: u32) -> u32 { Rate { percent: None }.of(x) }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn price_is_plain() { assert_eq!(price(3), 3); }
+    #[test]
+    fn zero_is_free() { assert_eq!(price(0), 0); }
+    #[test]
+    fn a_rate_can_be_missing() { assert_eq!(Rate { percent: None }.of(1), 1); }
+}
+",
+    );
+    let output = repo.redproof();
+    let report = text(&output);
+    assert!(
+        report.contains("3 new tests, 1 fail on the old code, 1 do not compile on it"),
+        "{report}"
+    );
+    assert!(line(&report, "NEVER RED").contains("user::tests::zero_is_free"));
+    assert!(line(&report, " struct Rate ").starts_with("UNCHECKED"));
+    assert!(!report.contains("UNCLEAR"), "{report}");
+}
+
+#[test]
+fn a_flaky_test_and_a_constant_get_the_right_verdict() {
+    let repo = Repo::new("flaky");
+    repo.write(
+        "src/lib.rs",
+        "const LIMIT: u32 = 1;\npub fn small(x: u32) -> bool { x < LIMIT }\npub fn speed(x: u32) -> u32 { x + x }\n",
+    );
+    repo.commit();
+    repo.write(
+        "src/lib.rs",
+        "const LIMIT: u32 = 9;\npub fn small(x: u32) -> bool { x < LIMIT }\npub fn speed(x: u32) -> u32 { x * 2 }\n",
+    );
+    // Fails whenever two of its runs overlap or follow a failure, never because of `speed`.
+    repo.write(
+        "tests/it.rs",
+        "#[test] fn five_is_small() { assert!(demo::small(5)); }
+#[test]
+fn every_other_run_fails() {
+    assert_eq!(demo::speed(2), 4);
+    let flag = concat!(env!(\"CARGO_TARGET_TMPDIR\"), \"/flag\");
+    if std::path::Path::new(flag).exists() {
+        std::fs::remove_file(flag).unwrap();
+        panic!(\"flaky\");
+    }
+    std::fs::write(flag, \"\").unwrap();
+}
+",
+    );
+    let output = repo.redproof();
+    let report = text(&output);
+    assert!(line(&report, " small ").starts_with("PROVEN"), "{report}");
+    assert!(line(&report, " small ").contains("(with const LIMIT)"));
+    assert!(!report.contains("UNCHECKED"), "{report}");
+    // With one flag the runs alternate, which is the worst case for telling them apart.
+    assert!(!line(&report, " speed ").contains("five_is_small"));
+}
+
+#[test]
+fn the_repository_is_left_as_it_was() {
+    let repo = Repo::new("untouched");
+    repo.write("src/lib.rs", "pub fn a() -> u8 { 1 }\n");
+    repo.commit();
+    repo.write("src/lib.rs", "pub fn a() -> u8 { 2 }\n");
+    repo.write("staged.txt", "x\n");
+    repo.git(&["add", "staged.txt"]);
+    let state = || {
+        let run = |args: &[&str]| {
+            let mut git = Command::new("git");
+            text(
+                &git.args(args)
+                    .current_dir(repo.root())
+                    .output()
+                    .expect("git"),
+            )
+        };
+        let index = std::fs::read(repo.root().join(".git/index")).expect("index");
+        (run(&["count-objects", "-v"]), index)
+    };
+    let before = state();
+    let report = text(&repo.redproof());
+    assert!(line(&report, " a ").starts_with("UNREACHED"));
+    assert_eq!(before, state());
+
+    // A second run starts from the first one's folder.
+    repo.write("src/lib.rs", "pub fn a() -> u8 { 1 }\npub fn b() {}\n");
+    let report = text(&repo.redproof());
+    assert!(
+        line(&report, " b ").contains("new, no test runs it"),
+        "{report}"
+    );
+    assert!(!report.contains(" a "));
 }

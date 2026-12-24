@@ -38,22 +38,32 @@ pub struct Runner {
     pub threads: usize,
     pub scratch: PathBuf,
     pub first_timeout: Duration,
+    /// What a test gets at least when a change is reverted, however quick it was before.
+    pub least_timeout: Duration,
+}
+
+#[derive(Debug, Default)]
+pub struct Listed {
+    pub cases: Vec<TestCase>,
+    pub ignored: Vec<TestCase>,
 }
 
 impl Runner {
-    pub fn list(&self) -> Result<Vec<TestCase>> {
-        let mut cases = Vec::new();
+    pub fn list(&self) -> Result<Listed> {
+        let mut listed = Listed::default();
         for (binary, exe) in self.binaries.iter().enumerate() {
             let ignored: BTreeSet<String> = list_binary(exe, &["--ignored"])?.into_iter().collect();
             let names = list_binary(exe, &[])?;
-            cases.extend(
-                names
-                    .into_iter()
-                    .filter(|n| !ignored.contains(n))
-                    .map(|name| TestCase { binary, name }),
-            );
+            for name in names {
+                let kind = if ignored.contains(&name) {
+                    &mut listed.ignored
+                } else {
+                    &mut listed.cases
+                };
+                kind.push(TestCase { binary, name });
+            }
         }
-        Ok(cases)
+        Ok(listed)
     }
 
     /// Every test once with nothing reverted, noting the changes each one goes through.
@@ -199,6 +209,7 @@ mod tests {
             threads: 3,
             scratch: PathBuf::new(),
             first_timeout: Duration::from_secs(1),
+            least_timeout: Duration::from_secs(1),
         }
     }
 

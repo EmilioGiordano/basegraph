@@ -92,7 +92,7 @@ pub fn build_tests(
     }
     let errors: Vec<CompileError> = messages
         .iter()
-        .filter_map(|m| compile_error(&[root, dir], m))
+        .filter_map(|m| compile_error(&[dir, root], m))
         .collect();
     if errors.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
