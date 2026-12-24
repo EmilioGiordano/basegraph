@@ -191,7 +191,7 @@ fn declared_by_path(root: &Path, path: &Path) -> Option<(PathBuf, bool)> {
                 let target = path_attribute(m).and_then(|p| folder.join(p).canonicalize().ok());
                 target.as_ref() == Some(&wanted)
             };
-            let for_tests = declaration(text.contains("path").then_some(&text)?, is_it)?;
+            let for_tests = declaration(text.contains("#[path").then_some(&text)?, is_it)?;
             Some((file, for_tests))
         })
 }

@@ -60,9 +60,10 @@ pub fn judge(
     clock: &mut Clock,
     old_code: impl FnOnce(&[NewTest]) -> Result<OldCode>,
 ) -> Result<Report> {
-    let end = Instant::now() + scope.limit;
     let listed = runner.list()?;
     let found = find_cases(root, &changes.new_tests, runner, &listed);
+    clock.lap("finding the new tests");
+    let end = Instant::now() + scope.limit;
     let is_new: BTreeSet<usize> = found.iter().flat_map(|(_, c)| c).copied().collect();
     let mut bench = Bench {
         runner,
@@ -123,8 +124,7 @@ pub fn judge(
     let mut on_old: BTreeMap<usize, TestVerdict> = BTreeMap::new();
     for (test, cases) in found {
         if cases.is_empty() {
-            let path = test.path.clone();
-            report.new_tests.push((path, TestVerdict::NotRun));
+            report.not_run.push(test.clone());
         }
         for at in cases {
             let verdict = match (alone.get(&at), &old) {

@@ -33,7 +33,7 @@ Then one line for each thing to know, `TAG subject | note`. New tests come first
 - `UNCLEAR`: the old code cannot judge this new test, for the reason given. `NO BUILD` says why
   the old code does not build next to the new tests.
 - `FLAKY`: a new test that fails on some runs with the change in place.
-- `NOT RUN`: a new test that is ignored or in no tested package. A crate outside the workspace
+- `NOT RUN`: new tests that are ignored or in no tested package, by file. A crate outside the workspace
   needs a run of its own with `--cargo-dir`.
 - `NO TIME`: `--limit` was over before the answer. New tests say it as `UNCLEAR`.
 - `BROKEN`: a test that is new or runs a changed function fails with the change in place.
@@ -82,5 +82,6 @@ when there is no report, with the reason on stderr.
 - No line for changed test helpers and fixtures, `.md` files, files with a leading dot and
   saved seeds of property tests.
 - A change of `pub` alone gets no line.
-- Stopped from outside, it leaves its `cargo` or test running.
+- When it is killed, its children live on. Stop by hand the `cargo` or the test executable
+  that has `<home>/target` in its path or command line, or that has the dead process as parent.
 - Code that no test build compiles, such as another platform's, is `UNREACHED`.

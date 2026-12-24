@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::sites::{Fixed, Site};
+use crate::sites::{Fixed, NewTest, Site};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -36,7 +36,6 @@ pub enum TestVerdict {
     Unclear(&'static str),
     /// It does not pass every time with the change in place.
     Flaky,
-    NotRun,
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +47,8 @@ pub struct Report {
     pub sites: Vec<(Site, Verdict)>,
     pub fixed: Vec<Fixed>,
     pub new_tests: Vec<(String, TestVerdict)>,
+    /// New tests that are ignored or in no tested package.
+    pub not_run: Vec<NewTest>,
     /// Tests that fail with nothing reverted, so they prove nothing.
     pub broken: Vec<String>,
     /// The time was over before everything was tried.
@@ -66,6 +67,7 @@ impl Report {
         };
         self.sites.iter().any(|(_, v)| gap(v))
             || self.new_tests.iter().any(|(_, v)| test_gap(v))
+            || !self.not_run.is_empty()
             || !self.broken.is_empty()
             || !self.fixed.is_empty()
     }
@@ -87,9 +89,21 @@ impl Report {
                 TestVerdict::NeverRed => ("NEVER RED", "passes on the old code"),
                 TestVerdict::Unclear(why) => ("UNCLEAR", *why),
                 TestVerdict::Flaky => ("FLAKY", "fails on some runs with the change in place"),
-                TestVerdict::NotRun => ("NOT RUN", "ignored or in no tested package"),
             };
             line(out, tag, test, &format!("new test, {note}"));
+        }
+        let mut not_run: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for test in &self.not_run {
+            not_run.entry(&test.file).or_default().push(&test.path);
+        }
+        for (file, tests) in not_run {
+            let more = match tests.len().saturating_sub(3) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            let names = tests[..tests.len().min(3)].join(", ");
+            let note = format!("new tests, ignored or in no tested package: {names}{more}");
+            line(out, "NOT RUN", file, &note);
         }
         for test in &self.broken {
             line(out, "BROKEN", test, "fails with the change in place");
@@ -173,7 +187,7 @@ impl Report {
             &self.base[..self.base.len().min(9)],
             self.sites.len(),
             self.tests_run,
-            self.new_tests.len(),
+            self.new_tests.len() + self.not_run.len(),
             count(TestVerdict::Red),
         );
         for (verdict, what) in [

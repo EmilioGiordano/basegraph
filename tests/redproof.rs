@@ -149,7 +149,8 @@ fn every_change_gets_its_verdict() {
     assert!(line(&report, " calls_gone:").starts_with("PROVEN"));
     assert!(line(&report, " calls_gone:").contains("(with gone)"));
     assert!(report.contains("NEVER RED unproven_keeps_small_values"));
-    assert!(line(&report, "NOT RUN").contains("skipped"));
+    assert!(line(&report, "NOT RUN").contains("tests/it.rs"));
+    assert!(line(&report, "NOT RUN").ends_with("package: skipped"));
     assert!(!report.contains("untouched"));
 
     let source = std::fs::read_to_string(repo.root().join("src/lib.rs")).expect("source");
