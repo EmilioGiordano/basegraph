@@ -1013,7 +1013,14 @@ fn two_workspaces_give_one_report() {
         line(&alone, "NOT RUN").contains("add -p inner --cargo-dir vendor/inner: two"),
         "{alone}"
     );
-    assert!(line(&alone, " by_inner:").starts_with("UNREACHED"));
+    let apart = line(&alone, "vendor/inner/src/lib.rs |");
+    assert!(apart.starts_with("UNCHECKED"), "{alone}");
+    assert!(
+        apart.contains("add -p inner --cargo-dir vendor/inner for them: by_inner:2, by_none:3"),
+        "{alone}"
+    );
+    assert!(line(&alone, " by_outer:").starts_with("PROVEN"), "{alone}");
+    assert!(!alone.contains("UNREACHED"), "{alone}");
 
     let dirs = ["--cargo-dir", ".", "--cargo-dir", "vendor/inner"];
     let both = [&dirs[..], &["-p", "demo", "-p", "inner"]].concat();
