@@ -237,21 +237,16 @@ fn build_instrumented(
             bail!("the change itself does not compile:\n{}", texts.join("\n"));
         }
         let mut guilty = guilty_sites(&errors, &placed);
+        let mut reason = "old body does not compile here";
         if guilty.is_empty() {
-            let why = errors.first().map(|e| e.text.clone()).unwrap_or_default();
-            guilty = suspects(&changes.sites)
-                .into_iter()
-                .map(|id| (id, format!("it breaks code around it: {why}")))
-                .collect();
+            guilty = suspects(&changes.sites);
+            reason = "old body may break the code around it";
         }
         for site in std::mem::take(&mut changes.sites) {
-            match guilty.get(&site.id) {
-                Some(why) => changes.fix(
-                    &site.file,
-                    &site.function.label,
-                    &format!("the old body does not compile here: {why}"),
-                ),
-                None => changes.sites.push(site),
+            if guilty.contains(&site.id) {
+                changes.fix(&site.file, &site.function.label, reason);
+            } else {
+                changes.sites.push(site);
             }
         }
     }
@@ -260,12 +255,12 @@ fn build_instrumented(
 /// The sites that can break code outside of them. Only an `async` or `impl` signature lets a
 /// body show, as when a future is no longer `Send`. Without them it is any old body, and
 /// with no site left the build tells whether the change itself is at fault.
-fn suspects(sites: &[Site]) -> Vec<usize> {
+fn suspects(sites: &[Site]) -> BTreeSet<usize> {
     let shows = |s: &&Site| {
         let mut words = s.function.signature.split_whitespace();
         words.any(|w| matches!(w, "async" | "impl"))
     };
-    let ids = |found: Vec<&Site>| found.iter().map(|s| s.id).collect::<Vec<_>>();
+    let ids = |found: Vec<&Site>| found.iter().map(|s| s.id).collect::<BTreeSet<_>>();
     let old = || sites.iter().filter(|s| s.old != Old::Missing);
     let mut found = ids(old().filter(shows).collect());
     if found.is_empty() {
@@ -294,26 +289,15 @@ fn write_instrumented(dir: &Path, sites: &[Site]) -> Result<PlacedFiles> {
     Ok(placed)
 }
 
-/// The sites the errors point at, each with its first message.
-fn guilty_sites(errors: &[CompileError], placed: &PlacedFiles) -> BTreeMap<usize, String> {
-    let mut guilty = BTreeMap::new();
-    for error in errors {
-        let hit = error.places.iter().find_map(|(path, lines)| {
-            let places = placed
-                .iter()
-                .find(|(p, _)| same_file(p, path))
-                .map(|(_, places)| places)?;
-            places
-                .iter()
-                .find(|p| p.lines.start < lines.end && lines.start < p.lines.end)
-        });
-        if let Some(place) = hit {
-            guilty
-                .entry(place.site)
-                .or_insert_with(|| error.text.clone());
-        }
-    }
-    guilty
+/// The sites the errors point at.
+fn guilty_sites(errors: &[CompileError], placed: &PlacedFiles) -> BTreeSet<usize> {
+    let site_of = |(path, lines): &(PathBuf, std::ops::Range<usize>)| {
+        let (_, places) = placed.iter().find(|(p, _)| same_file(p, path))?;
+        let hit = |p: &&Placed| p.lines.start < lines.end && lines.start < p.lines.end;
+        places.iter().find(hit).map(|p| p.site)
+    };
+    let of_error = |e: &CompileError| e.places.iter().find_map(site_of);
+    errors.iter().filter_map(of_error).collect()
 }
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
@@ -426,12 +410,7 @@ mod tests {
             places: vec![(path.clone(), lines)],
             text: "no".to_string(),
         };
-        assert_eq!(
-            guilty_sites(&[error(13..14)], &placed)
-                .keys()
-                .collect::<Vec<_>>(),
-            [&2]
-        );
+        assert_eq!(guilty_sites(&[error(13..14)], &placed), BTreeSet::from([2]));
         assert!(guilty_sites(&[error(9..12)], &placed).is_empty());
     }
 }

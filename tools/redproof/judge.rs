@@ -14,9 +14,6 @@ use crate::sites::{Changes, NewTest, Old, Site};
 use crate::test_files::module_path;
 use crate::Clock;
 
-/// Tests named in the report for one change; more would only cost tokens.
-const NAMED: usize = 3;
-
 /// How a test takes the loss of a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Red {
@@ -229,18 +226,15 @@ impl Bench<'_> {
         if reaching.is_empty() {
             return Ok(Verdict::Unreached);
         }
-        let red = self.red_without(&site.id.to_string(), reaching, NAMED)?;
-        let named = |kind: Red| -> Vec<String> {
-            let matching = red.iter().filter(|(_, r)| *r == kind).take(NAMED);
-            matching
-                .map(|(at, _)| self.cases[*at].name.clone())
-                .collect()
+        let red = self.red_without(&site.id.to_string(), reaching, 1)?;
+        let named = |kind: Red| {
+            let (at, _) = red.iter().find(|(_, r)| *r == kind)?;
+            Some(self.cases[*at].name.clone())
         };
-        let (fails, hangs) = (named(Red::Fails), named(Red::Hangs));
-        Ok(match (fails.is_empty(), hangs.is_empty()) {
-            (false, _) => Verdict::Proven(fails),
-            (true, false) => Verdict::Hangs(hangs),
-            (true, true) => Verdict::Unproven(reaching.len()),
+        Ok(match (named(Red::Fails), named(Red::Hangs)) {
+            (Some(by), _) => Verdict::Proven(by),
+            (None, Some(by)) => Verdict::Hangs(by),
+            (None, None) => Verdict::Unproven(reaching.len()),
         })
     }
 
@@ -266,9 +260,9 @@ impl Bench<'_> {
                     Red::No => {}
                     kind => red.push((at, kind)),
                 }
-            }
-            if red.iter().filter(|(_, r)| *r == Red::Fails).count() >= enough {
-                break;
+                if red.iter().filter(|(_, r)| *r == Red::Fails).count() >= enough {
+                    return Ok(red);
+                }
             }
         }
         Ok(red)

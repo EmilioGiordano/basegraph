@@ -1,15 +1,16 @@
 //! The verdicts as short lines: the reader is usually a model that pays per token.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::sites::{Fixed, Site};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// These tests fail once the change is reverted.
-    Proven(Vec<String>),
-    /// These tests do not finish once it is reverted.
-    Hangs(Vec<String>),
+    /// This test fails once the change is reverted.
+    Proven(String),
+    /// This test does not finish once it is reverted.
+    Hangs(String),
     /// This many tests run the change and all pass without it.
     Unproven(usize),
     Unreached,
@@ -60,71 +61,91 @@ impl Report {
 
     pub fn text(&self) -> String {
         let mut out = self.header();
-        let mut line = |tag: &str, subject: &str, note: &str| {
-            let _ = writeln!(out, "{tag:<9} {subject} | {note}");
-        };
-        for (site, verdict) in &self.sites {
-            let mut place = format!(
-                "{}:{} {}",
-                site.file, site.function.line, site.function.label
-            );
-            if !site.with.is_empty() {
-                let _ = write!(place, " (with {})", site.with.join(", "));
-            }
-            match verdict {
-                Verdict::Proven(by) => line("PROVEN", &place, &by.join(", ")),
-                Verdict::Hangs(by) => line(
-                    "TIMEOUT",
-                    &place,
-                    &format!("without the change these do not finish: {}", by.join(", ")),
-                ),
-                Verdict::Unproven(n) => line(
-                    "UNPROVEN",
-                    &place,
-                    &format!("{n} tests run it, all pass without the change"),
-                ),
-                Verdict::Unreached => line("UNREACHED", &place, "no test runs it"),
-                Verdict::NewCode(0) => line("UNREACHED", &place, "new, no test runs it"),
-                Verdict::NewCode(n) => line("NEW", &place, &format!("run by {n} or more tests")),
-            }
-        }
-        for fixed in &self.fixed {
-            let subject = format!("{} {}", fixed.file, fixed.label);
-            line("UNCHECKED", &subject, &fixed.reason);
-        }
-        for (test, verdict) in &self.new_tests {
-            match verdict {
-                TestVerdict::Red | TestVerdict::NeedsChange => {}
-                TestVerdict::Hangs => {
-                    line("TIMEOUT", test, "new test, does not finish on the old code")
-                }
-                TestVerdict::NeverRed => {
-                    line("NEVER RED", test, "new test, passes on the old code")
-                }
-                TestVerdict::Unclear(why) => line("UNCLEAR", test, &format!("new test, {why}")),
-                TestVerdict::Flaky => line(
-                    "FLAKY",
-                    test,
-                    "new test, fails on some runs with the change in place",
-                ),
-                TestVerdict::NotRun => {
-                    line("NOT RUN", test, "new test, ignored or in no tested package")
-                }
-            }
-        }
-        for test in &self.broken {
-            line("BROKEN", test, "fails with the change in place");
-        }
-        if let Some(why) = &self.old_code_error {
-            line("NO BUILD", "old code with the new tests", why);
-        }
-        if self.quick {
-            out.push_str(
-                "--quick: only the new tests ran, others may run or prove these functions.\n",
-            );
-        }
+        self.test_lines(&mut out);
+        self.site_lines(&mut out);
+        self.fixed_lines(&mut out);
         self.legend(&mut out);
         out
+    }
+
+    fn test_lines(&self, out: &mut String) {
+        for (test, verdict) in &self.new_tests {
+            let (tag, note) = match verdict {
+                TestVerdict::Red | TestVerdict::NeedsChange => continue,
+                TestVerdict::Hangs => ("TIMEOUT", "does not finish on the old code"),
+                TestVerdict::NeverRed => ("NEVER RED", "passes on the old code"),
+                TestVerdict::Unclear(why) => ("UNCLEAR", *why),
+                TestVerdict::Flaky => ("FLAKY", "fails on some runs with the change in place"),
+                TestVerdict::NotRun => ("NOT RUN", "ignored or in no tested package"),
+            };
+            line(out, tag, test, &format!("new test, {note}"));
+        }
+        for test in &self.broken {
+            line(out, "BROKEN", test, "fails with the change in place");
+        }
+        if let Some(why) = &self.old_code_error {
+            line(out, "NO BUILD", "old code with the new tests", why);
+        }
+    }
+
+    /// One line for every proof, and one for every file with the functions that lack it.
+    fn site_lines(&self, out: &mut String) {
+        let mut lacking: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
+        let mut new = 0;
+        for (site, verdict) in &self.sites {
+            let mut name = format!("{}:{}", site.function.label, site.function.line);
+            if !site.with.is_empty() {
+                let _ = write!(name, " (with {})", site.with.join(", "));
+            }
+            let place = format!("{} {name}", site.file);
+            let tag = match verdict {
+                Verdict::Proven(by) => {
+                    line(out, "PROVEN", &place, by);
+                    continue;
+                }
+                Verdict::Hangs(by) => {
+                    let note = format!("without the change this does not finish: {by}");
+                    line(out, "TIMEOUT", &place, &note);
+                    continue;
+                }
+                Verdict::NewCode(1..) => {
+                    new += 1;
+                    continue;
+                }
+                Verdict::Unproven(tests) => {
+                    let _ = write!(name, " in {tests} tests");
+                    "UNPROVEN"
+                }
+                Verdict::Unreached | Verdict::NewCode(_) => "UNREACHED",
+            };
+            lacking.entry((tag, &site.file)).or_default().push(name);
+        }
+        for ((tag, file), names) in lacking {
+            line(out, tag, file, &names.join(", "));
+        }
+        if new > 0 {
+            let _ = writeln!(out, "{:<9} {new} functions, all run by tests", "NEW");
+        }
+    }
+
+    fn fixed_lines(&self, out: &mut String) {
+        let mut files: BTreeMap<&str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
+        for Fixed {
+            file,
+            label,
+            reason,
+        } in &self.fixed
+        {
+            let reasons = files.entry(file).or_default();
+            reasons.entry(reason).or_default().push(label);
+        }
+        for (file, reasons) in files {
+            let parts: Vec<String> = reasons
+                .iter()
+                .map(|(reason, labels)| format!("{reason}: {}", labels.join(", ")))
+                .collect();
+            line(out, "UNCHECKED", file, &parts.join("; "));
+        }
     }
 
     fn header(&self) -> String {
@@ -150,6 +171,11 @@ impl Report {
 
     /// Only for verdicts that could be read as a fault that they are not.
     fn legend(&self, out: &mut String) {
+        if self.quick {
+            out.push_str(
+                "--quick: only the new tests ran, others may run or prove the functions.\n",
+            );
+        }
         if self
             .sites
             .iter()
@@ -165,4 +191,8 @@ impl Report {
             out.push_str("NEVER RED: right for a test that guards what the change keeps, else it proves nothing. Property tests ran one seed.\n");
         }
     }
+}
+
+fn line(out: &mut String, tag: &str, subject: &str, note: &str) {
+    let _ = writeln!(out, "{tag:<9} {subject} | {note}");
 }

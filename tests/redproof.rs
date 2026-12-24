@@ -136,17 +136,18 @@ fn every_change_gets_its_verdict() {
     let output = repo.redproof();
     let report = text(&output);
     assert_eq!(output.status.code(), Some(1), "{report}");
-    assert!(line(&report, " proven ").starts_with("PROVEN"));
-    assert!(line(&report, " proven ").contains("proven_adds_one"));
-    assert!(line(&report, " Counter::bump ").starts_with("PROVEN"));
-    assert!(line(&report, " endless ").starts_with("TIMEOUT"));
-    assert!(line(&report, " unproven ").starts_with("UNPROVEN"));
-    assert!(line(&report, " unreached ").starts_with("UNREACHED"));
-    assert!(line(&report, " added ").starts_with("NEW"));
-    assert!(line(&report, " signature ").starts_with("UNCHECKED"));
-    assert!(line(&report, " calls_gone ").starts_with("PROVEN"));
-    assert!(line(&report, " calls_gone ").contains("(with gone)"));
-    assert!(line(&report, " not_alone |").starts_with("UNCHECKED"));
+    assert!(line(&report, " proven:").starts_with("PROVEN"));
+    assert!(line(&report, " proven:").contains("proven_adds_one"));
+    assert!(line(&report, " Counter::bump:").starts_with("PROVEN"));
+    assert!(line(&report, " endless:").starts_with("TIMEOUT"));
+    assert!(line(&report, " unproven:").starts_with("UNPROVEN"));
+    assert!(line(&report, " unreached:").starts_with("UNREACHED"));
+    assert!(line(&report, "NEW ").contains("1 functions"));
+    let unchecked = line(&report, "UNCHECKED");
+    assert!(unchecked.contains("signature changed: not_alone, signature"));
+    assert!(unchecked.contains("goes back only in calls_gone: gone"));
+    assert!(line(&report, " calls_gone:").starts_with("PROVEN"));
+    assert!(line(&report, " calls_gone:").contains("(with gone)"));
     assert!(report.contains("NEVER RED unproven_keeps_small_values"));
     assert!(line(&report, "NOT RUN").contains("skipped"));
     assert!(!report.contains("untouched"));
@@ -228,7 +229,7 @@ mod tests {
         "{report}"
     );
     assert!(line(&report, "NEVER RED").contains("user::tests::zero_is_free"));
-    assert!(line(&report, " struct Rate ").starts_with("UNCHECKED"));
+    assert!(line(&report, "item changed: struct Rate").starts_with("UNCHECKED"));
     assert!(!report.contains("UNCLEAR"), "{report}");
 }
 
@@ -264,13 +265,13 @@ fn a_flaky_test_and_a_constant_get_the_right_verdict() {
     );
     let output = repo.redproof();
     let report = text(&output);
-    assert!(line(&report, " small ").starts_with("PROVEN"), "{report}");
-    assert!(line(&report, " small ").contains("(with const LIMIT)"));
+    assert!(line(&report, " small:").starts_with("PROVEN"), "{report}");
+    assert!(line(&report, " small:").contains("(with const LIMIT)"));
     assert!(
-        line(&report, "UNCHECKED").contains("const LIMIT | item changed, goes back only in small")
+        line(&report, "UNCHECKED").contains("item changed, goes back only in small: const LIMIT")
     );
     // With one flag the runs take turns, which is the worst case for telling them apart.
-    assert!(line(&report, " speed ").starts_with("UN"), "{report}");
+    assert!(line(&report, " speed:").starts_with("UN"), "{report}");
     assert!(line(&report, "FLAKY").contains("every_other_run_fails"));
 }
 
@@ -297,17 +298,14 @@ fn the_repository_is_left_as_it_was() {
     };
     let before = state();
     let report = text(&repo.redproof());
-    assert!(line(&report, " a ").starts_with("UNREACHED"));
+    assert!(line(&report, " a:").starts_with("UNREACHED"));
     assert_eq!(before, state());
 
     // A second run starts from the first one's folder.
     repo.write("src/lib.rs", "pub fn a() -> u8 { 1 }\npub fn b() {}\n");
     let report = text(&repo.redproof());
-    assert!(
-        line(&report, " b ").contains("new, no test runs it"),
-        "{report}"
-    );
-    assert!(!report.contains(" a "));
+    assert!(line(&report, " b:").starts_with("UNREACHED"), "{report}");
+    assert!(!report.contains(" a:"));
 }
 
 #[test]
@@ -382,7 +380,7 @@ fn a_constant_used_from_another_file_keeps_its_line() {
                 "#[test] fn five() { assert!(demo::other::g(5)); }\n",
             ),
         ],
-        &[(" const LIMIT ", "UNCHECKED"), (" f ", "UNREACHED")],
+        &[(": const LIMIT", "UNCHECKED"), (" f:", "UNREACHED")],
     );
     assert!(
         report.contains("1 new tests, 1 fail on the old code"),
@@ -480,7 +478,7 @@ fn a_test_is_looked_up_in_its_own_target() {
             ("src/main.rs", &main),
         ],
         &[("src/lib.rs", &format!("{lib}{}", tests("#[ignore]")))],
-        &[("tests::t", "NOT RUN"), (" a ", "UNREACHED")],
+        &[("tests::t", "NOT RUN"), (" a:", "UNREACHED")],
     );
     assert!(!report.contains("PROVEN"), "{report}");
 }
@@ -507,7 +505,7 @@ fn a_test_that_fails_in_turns_proves_nothing() {
             ("tests/it.rs", TAKES_TURNS),
         ],
         &[("src/lib.rs", "pub fn speed(x: u32) -> u32 { x * 2 }\n")],
-        &[(" speed ", "UNPROVEN")],
+        &[(" speed:", "UNPROVEN")],
     );
 }
 
@@ -533,7 +531,7 @@ fn quick_runs_only_the_new_tests() {
     );
     let report = text(&repo.redproof_with(&["--quick"]));
     assert!(report.contains(" 1 tests run;"), "{report}");
-    assert!(line(&report, " a ").starts_with("PROVEN"));
-    assert!(line(&report, " b ").starts_with("UNREACHED"));
-    assert!(line(&text(&repo.redproof()), " b ").starts_with("UNPROVEN"));
+    assert!(line(&report, " a:").starts_with("PROVEN"));
+    assert!(line(&report, " b:").starts_with("UNREACHED"));
+    assert!(line(&text(&repo.redproof()), " b:").starts_with("UNPROVEN"));
 }

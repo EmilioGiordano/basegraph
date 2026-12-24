@@ -11,13 +11,14 @@ It checks the working tree, uncommitted changes included, against the merge base
 
 ## Reading the answer
 
-One line for each thing to know, `TAG subject | note`:
+One line for each thing to know, `TAG subject | note`. New tests come first, then functions as
+`name:line`. Functions with the same lack share the line of their file.
 
-- `PROVEN`: these tests fail when this function alone gets its old body back.
+- `PROVEN`: this test fails when this function alone gets its old body back. Others may too.
 - `UNPROVEN`: tests run it and all pass without the change. Right for a refactor or a
   speed-up. Otherwise a test is missing.
 - `UNREACHED`: no test runs it.
-- `NEW`: the function did not exist. Says how many of the tests it had to run go through it.
+- `NEW`: how many functions did not exist and are run by tests. That is all it says of them.
 - `TIMEOUT`: without the change the test does not finish. An endless loop that was fixed, or
   only slower old code: read it.
 - `NEVER RED`: a new or changed test that passes on the old code. Right for a guard of
@@ -27,7 +28,8 @@ One line for each thing to know, `TAG subject | note`:
 - `UNCLEAR`: the old code cannot judge this new test, for the reason given. `NO BUILD` says why
   the old code does not build next to the new tests.
 - `FLAKY`: a new test that fails on some runs with the change in place.
-- `NOT RUN`: a new test that is ignored or in no tested package.
+- `NOT RUN`: a new test that is ignored or in no tested package. A crate outside the workspace
+  needs a run of its own with `--cargo-dir`.
 - `BROKEN`: a test that is new or runs a changed function fails with the change in place.
 
 `(with x, y)` after a function: those changes went back together with it.
