@@ -48,8 +48,9 @@ several in a line.
   have. Nothing is known of them.
 - `NEVER RED`: a new or changed test that passes on the old code. Right for a guard of
   behaviour that stays. Otherwise it proves nothing.
-- `UNCHECKED`: no switch takes this change out everywhere. No verdict on it, but the new tests
-  were run on the whole old code.
+- `UNCHECKED`: no verdict on this change, for the reason given: no switch takes it out
+  everywhere, and then only the run on the whole old code covers it, or the tests of its package
+  did not run.
 - `UNCLEAR`: the old code cannot judge this new test, for the reason given. `NO BUILD` says why
   the old code does not build next to the new tests.
 - `FLAKY`: a new test that fails on some runs with the change in place.

@@ -166,7 +166,7 @@ pub fn set_apart(root: &Path, report: &mut Report, tested: &BTreeSet<PathBuf>) {
         };
         fixed.push(Fixed {
             file: site.file.clone(),
-            label: site.function.label.clone(),
+            label: format!("{}:{}", site.function.label, site.function.line),
             reason: format!(
                 "the tests of this package did not run, {} for them",
                 home.options

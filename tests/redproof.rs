@@ -1016,7 +1016,7 @@ fn two_workspaces_give_one_report() {
     let apart = line(&alone, "vendor/inner/src/lib.rs |");
     assert!(apart.starts_with("UNCHECKED"), "{alone}");
     assert!(
-        apart.contains("add -p inner --cargo-dir vendor/inner for them: by_inner, by_none"),
+        apart.contains("add -p inner --cargo-dir vendor/inner for them: by_inner:2, by_none:3"),
         "{alone}"
     );
     assert!(line(&alone, " by_outer:").starts_with("PROVEN"), "{alone}");
