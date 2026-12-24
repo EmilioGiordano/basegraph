@@ -59,6 +59,7 @@ pub fn judge(
     scope: Scope,
     clock: &mut Clock,
     old_code: impl FnOnce(&[NewTest]) -> Result<OldCode>,
+    save: &dyn Fn(&Report),
 ) -> Result<Report> {
     let listed = runner.list()?;
     let found = find_cases(root, &changes.new_tests, runner, &listed);
@@ -102,8 +103,26 @@ pub fn judge(
         let left = end.saturating_duration_since(Instant::now());
         bench.end = end - (one_by_one * 3).min(left / 2);
     }
-    let mut judged = judge_sites(&mut bench, changes.sites, &all_red, &is_new, scope.quick)?;
+    let lost = found.iter().filter(|(_, cases)| cases.is_empty());
+    let mut report = Report {
+        base: scope.base,
+        unfinished: true,
+        quick: scope.quick,
+        fixed: changes.fixed,
+        not_run: lost.map(|(test, _)| test.clone()).collect(),
+        ..Report::default()
+    };
+    let mut note = |judged: &[Judged]| {
+        report.sites = judged.iter().map(Judged::answer).collect();
+        save(&report);
+    };
+    let sites = changes.sites;
+    let mut judged = judge_sites(&mut bench, sites, &all_red, &is_new, scope.quick, &mut note)?;
     clock.lap("tests without each change");
+    report.broken = bench.broken(&is_new);
+    let ran = |b: &&Baseline| b.outcome != Outcome::Cut;
+    report.tests_run = bench.baselines.values().filter(ran).count();
+    save(&report);
 
     // When the diff is only bodies behind switches, all of them off is the old code already.
     let started = Instant::now();
@@ -116,16 +135,8 @@ pub fn judge(
         None
     };
     bench.end = end + started.elapsed();
-    let mut report = Report {
-        base: scope.base,
-        quick: scope.quick,
-        ..Report::default()
-    };
     let mut on_old: BTreeMap<usize, TestVerdict> = BTreeMap::new();
     for (test, cases) in found {
-        if cases.is_empty() {
-            report.not_run.push(test.clone());
-        }
         for at in cases {
             let verdict = match (alone.get(&at), &old) {
                 (None, _) if bench.baselines[&at].outcome == Outcome::Cut => NO_TIME,
@@ -145,6 +156,7 @@ pub fn judge(
             on_old.insert(at, verdict);
             let name = listed.cases[at].name.clone();
             report.new_tests.push((name, verdict));
+            save(&report);
         }
     }
     for one in &mut judged {
@@ -152,19 +164,6 @@ pub fn judge(
     }
     clock.lap("old code");
 
-    let matters = |at: &usize| {
-        let reached = bench.baselines.get(at).map(|b| &b.reached);
-        is_new.contains(at) || reached.is_some_and(|r| !r.is_empty())
-    };
-    let broken = bench
-        .baselines
-        .iter()
-        .filter(|(at, b)| matches!(b.outcome, Outcome::Fail | Outcome::TimedOut) && matters(at));
-    report.broken = broken
-        .map(|(at, _)| listed.cases[*at].name.clone())
-        .collect();
-    let ran = |b: &&Baseline| b.outcome != Outcome::Cut;
-    report.tests_run = bench.baselines.values().filter(ran).count();
     report.cut = bench.cut_short()
         || report.new_tests.iter().any(|(_, v)| *v == NO_TIME)
         || judged.iter().any(|j| j.verdict == Verdict::Cut);
@@ -172,8 +171,14 @@ pub fn judge(
     if let Some(OldCode::Impossible(why)) = old.map(|o| o.built) {
         report.old_code_error = Some(why);
     }
-    report.fixed = changes.fixed;
+    report.unfinished = false;
     Ok(report)
+}
+
+impl Judged {
+    fn answer(&self) -> (Site, Verdict) {
+        (self.site.clone(), self.verdict.clone())
+    }
 }
 
 /// New tests are the likely proof. All the others only run when that is not enough.
@@ -183,6 +188,7 @@ fn judge_sites(
     all_red: &BTreeMap<usize, Red>,
     is_new: &BTreeSet<usize>,
     quick: bool,
+    note: &mut dyn FnMut(&[Judged]),
 ) -> Result<Vec<Judged>> {
     let mut judged = Vec::new();
     for site in sites {
@@ -193,12 +199,17 @@ fn judge_sites(
             verdict,
             failed,
         });
+        note(&judged);
     }
     let settled = |v: &Verdict| matches!(v, Verdict::Proven(_) | Verdict::NewCode(1..));
     if !quick && !judged.iter().all(|j| settled(&j.verdict)) {
         let others = (0..bench.cases.len()).filter(|at| !is_new.contains(at));
         bench.measure(others.collect())?;
-        for one in judged.iter_mut().filter(|j| !settled(&j.verdict)) {
+        for at in 0..judged.len() {
+            let one = &mut judged[at];
+            if settled(&one.verdict) {
+                continue;
+            }
             let mut others = bench.reaching(&one.site, |_| true);
             others.retain(|at| !is_new.contains(at));
             let (second, failed) = bench.verdict(&one.site, &others)?;
@@ -212,6 +223,7 @@ fn judge_sites(
                 (other, _) => other,
             };
             one.failed = failed;
+            note(&judged);
         }
     }
     if bench.cut_short() {
@@ -326,6 +338,15 @@ impl Bench<'_> {
 
     fn cut_short(&self) -> bool {
         self.baselines.values().any(|b| b.outcome == Outcome::Cut)
+    }
+
+    /// The tests that fail with the change in place and have to do with it.
+    fn broken(&self, is_new: &BTreeSet<usize>) -> Vec<String> {
+        let failed = self.baselines.iter().filter(|(at, b)| {
+            matches!(b.outcome, Outcome::Fail | Outcome::TimedOut)
+                && (is_new.contains(at) || !b.reached.is_empty())
+        });
+        failed.map(|(at, _)| self.cases[*at].name.clone()).collect()
     }
 
     fn green(&self, at: usize) -> bool {

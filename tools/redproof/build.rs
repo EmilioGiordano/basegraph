@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -36,29 +36,37 @@ pub enum Build {
     Failed(Vec<CompileError>),
 }
 
-pub fn workspace_packages(dir: &Path) -> Result<Vec<Package>> {
+pub struct Workspace {
+    pub root: PathBuf,
+    pub packages: Vec<Package>,
+}
+
+/// The workspace that `dir` is in.
+pub fn workspace(dir: &Path) -> Result<Workspace> {
     let output = Command::new(cargo_bin())
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .current_dir(dir)
-        .stderr(Stdio::inherit())
         .output()
         .context("running cargo metadata")?;
     if !output.status.success() {
-        bail!("cargo metadata failed in {}", dir.display());
+        let why = String::from_utf8_lossy(&output.stderr);
+        bail!("cargo metadata failed in {}: {}", dir.display(), why.trim());
     }
     let meta: Value = serde_json::from_slice(&output.stdout).context("reading cargo metadata")?;
     let packages = meta["packages"].as_array().cloned().unwrap_or_default();
-    Ok(packages
-        .iter()
-        .filter_map(|p| {
-            Some(Package {
-                name: p["name"].as_str()?.to_string(),
-                dir: Path::new(p["manifest_path"].as_str()?)
-                    .parent()?
-                    .to_path_buf(),
-            })
+    let package = |p: &Value| {
+        Some(Package {
+            name: p["name"].as_str()?.to_string(),
+            dir: Path::new(p["manifest_path"].as_str()?)
+                .parent()?
+                .to_path_buf(),
         })
-        .collect())
+    };
+    let root = meta["workspace_root"].as_str();
+    Ok(Workspace {
+        root: PathBuf::from(root.context("cargo metadata names no workspace")?),
+        packages: packages.iter().filter_map(package).collect(),
+    })
 }
 
 /// `root` is the checkout and `dir` the Cargo workspace in it.

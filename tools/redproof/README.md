@@ -11,11 +11,11 @@ It checks the working tree, uncommitted changes included, against the merge base
 
 ## Reading the answer
 
-The first line counts the new tests. Those that `test new files or modules` run new code from
+The first line counts the new tests and the changes that got no check. Those that `test new files or modules` run new code from
 a place the old code does not have, so they could not be tried on it.
 
 Then one line for each thing to know, `TAG subject | note`. New tests come first, then functions as
-`name:line`. Functions with the same lack share the line of their file.
+`name:line`, one on each line. Only `UNCHECKED` and `NO TIME` list several.
 
 - `PROVEN`: this test fails when this function alone gets its old body back. Others may too.
 - `MIXED`: this test fails when this function alone goes back, but passes on the whole old
@@ -33,8 +33,7 @@ Then one line for each thing to know, `TAG subject | note`. New tests come first
 - `UNCLEAR`: the old code cannot judge this new test, for the reason given. `NO BUILD` says why
   the old code does not build next to the new tests.
 - `FLAKY`: a new test that fails on some runs with the change in place.
-- `NOT RUN`: new tests that are ignored or in no tested package, by file. A crate outside the workspace
-  needs a run of its own with `--cargo-dir`.
+- `NOT RUN`: new tests that did not run, by file, with the options to add for them.
 - `NO TIME`: `--limit` was over before the answer. New tests say it as `UNCLEAR`.
 - `BROKEN`: a test that is new or runs a changed function fails with the change in place.
 
@@ -49,13 +48,20 @@ when there is no report, with the reason on stderr.
   of dependents count only when named.
 - `--quick`: only the new and changed tests. For a fix with its tests, in a package whose
   other tests are slow.
-- `--limit <seconds>`: time for running tests, 600 by default. Builds come on top. What has
-  no answer by then is reported as such.
+- `--limit <seconds>`: time for running tests in each workspace, 600 by default. Builds come
+  on top. What has no answer by then is reported as such.
 - `--cargo-dir <folder>`: the Cargo workspace, when it is not at the root of the repository.
+  For a change over several, name each one, `--cargo-dir . --cargo-dir vendor/x`: they run one
+  after the other and give one report, with the best answer for each function.
 - `-j`, `--test-threads`: cores for the build and tests at the same time.
 - `--home <folder>`: where it builds. By default one folder in the user cache for all the
   worktrees of a repository. Runs in the same folder wait for each other.
 - `--timings`: where the time went.
+
+## When it is stopped
+
+Answers are saved as they come in `<home>/report.txt`, which stderr names at the start. It says
+`UNFINISHED` until the run ends, and a `PROVEN` in it was not tried on the old code yet.
 
 ## How it works
 

@@ -38,9 +38,11 @@ pub enum TestVerdict {
     Flaky,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Report {
     pub base: String,
+    /// The run goes on, so answers are missing and some may change.
+    pub unfinished: bool,
     pub tests_run: usize,
     /// Only the new tests ran.
     pub quick: bool,
@@ -49,6 +51,8 @@ pub struct Report {
     pub new_tests: Vec<(String, TestVerdict)>,
     /// New tests that are ignored or in no tested package.
     pub not_run: Vec<NewTest>,
+    /// By file, why not, where that is known.
+    pub not_run_why: BTreeMap<String, String>,
     /// Tests that fail with nothing reverted, so they prove nothing.
     pub broken: Vec<String>,
     /// The time was over before everything was tried.
@@ -102,7 +106,9 @@ impl Report {
                 more => format!(" and {more} more"),
             };
             let names = tests[..tests.len().min(3)].join(", ");
-            let note = format!("new tests, ignored or in no tested package: {names}{more}");
+            let why = self.not_run_why.get(file).map(String::as_str);
+            let why = why.unwrap_or("ignored or in no tested package");
+            let note = format!("new tests, {why}: {names}{more}");
             line(out, "NOT RUN", file, &note);
         }
         for test in &self.broken {
@@ -113,9 +119,10 @@ impl Report {
         }
     }
 
-    /// One line for every proof, and one for every file with the functions that lack it.
+    /// One line for every function, but those without an answer share the one of their file.
     fn site_lines(&self, out: &mut String) {
-        let mut lacking: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
+        let mut lacking: Vec<(&str, &str, usize, String)> = Vec::new();
+        let mut cut: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         let mut new = 0;
         for (site, verdict) in &self.sites {
             let mut name = format!("{}:{}", site.function.label, site.function.line);
@@ -123,7 +130,7 @@ impl Report {
                 let _ = write!(name, " (with {})", site.with.join(", "));
             }
             let place = format!("{} {name}", site.file);
-            let tag = match verdict {
+            let (tag, note) = match verdict {
                 Verdict::Proven(by) => {
                     line(out, "PROVEN", &place, by);
                     continue;
@@ -142,17 +149,21 @@ impl Report {
                     new += 1;
                     continue;
                 }
-                Verdict::Unproven(tests) => {
-                    let _ = write!(name, " in {tests} tests");
-                    "UNPROVEN"
+                Verdict::Unproven(tests) => ("UNPROVEN", format!("{place} | {tests} tests run it")),
+                Verdict::Unreached | Verdict::NewCode(_) => ("UNREACHED", place),
+                Verdict::Cut => {
+                    cut.entry(&site.file).or_default().push(name);
+                    continue;
                 }
-                Verdict::Unreached | Verdict::NewCode(_) => "UNREACHED",
-                Verdict::Cut => "NO TIME",
             };
-            lacking.entry((tag, &site.file)).or_default().push(name);
+            lacking.push((tag, &site.file, site.function.line, note));
         }
-        for ((tag, file), names) in lacking {
-            line(out, tag, file, &names.join(", "));
+        lacking.sort();
+        for (tag, _, _, text) in lacking {
+            let _ = writeln!(out, "{tag:<9} {text}");
+        }
+        for (file, names) in cut {
+            line(out, "NO TIME", file, &names.join(", "));
         }
         if new > 0 {
             let _ = writeln!(out, "{:<9} {new} functions, all run by tests", "NEW");
@@ -171,20 +182,26 @@ impl Report {
             reasons.entry(reason).or_default().push(label);
         }
         for (file, reasons) in files {
-            let parts: Vec<String> = reasons
-                .iter()
-                .map(|(reason, labels)| format!("{reason}: {}", labels.join(", ")))
-                .collect();
-            line(out, "UNCHECKED", file, &parts.join("; "));
+            for (reason, labels) in reasons {
+                let note = format!("{reason}: {}", labels.join(", "));
+                line(out, "UNCHECKED", file, &note);
+            }
         }
     }
 
     fn header(&self) -> String {
+        let base = &self.base[..self.base.len().min(9)];
+        if self.unfinished {
+            return format!(
+                "redproof against {base}, UNFINISHED: {} functions and {} new tests have an answer so far. PROVEN may still turn into MIXED, UNPROVEN and UNREACHED into PROVEN.\n",
+                self.sites.len(),
+                self.new_tests.len(),
+            );
+        }
         let count =
             |wanted: TestVerdict| self.new_tests.iter().filter(|(_, v)| *v == wanted).count();
         let mut out = format!(
-            "redproof against {}: {} functions to check, {} tests run; {} new tests, {} fail on the old code",
-            &self.base[..self.base.len().min(9)],
+            "redproof against {base}: {} functions to check, {} tests run; {} new tests, {} fail on the old code",
             self.sites.len(),
             self.tests_run,
             self.new_tests.len() + self.not_run.len(),
@@ -198,6 +215,9 @@ impl Report {
             if tests > 0 {
                 let _ = write!(out, ", {tests} {what}");
             }
+        }
+        if !self.fixed.is_empty() {
+            let _ = write!(out, "; {} changes without a check", self.fixed.len());
         }
         out.push('\n');
         out

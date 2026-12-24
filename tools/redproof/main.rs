@@ -9,6 +9,7 @@ mod functions;
 mod git;
 mod instrument;
 mod judge;
+mod merge;
 mod old_code;
 mod report;
 mod revive;
@@ -16,6 +17,7 @@ mod runner;
 mod sites;
 mod snapshot;
 mod test_files;
+mod workspaces;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -28,7 +30,7 @@ use clap::Parser;
 use build::{Build, CompileError, TestBinary};
 use instrument::Placed;
 use runner::Runner;
-use sites::{Changes, Old, Site};
+use sites::{Changes, NewTest, Old, Site};
 use snapshot::{ChangedFile, Snapshot};
 
 #[derive(Parser)]
@@ -46,9 +48,10 @@ struct Cli {
     /// Packages whose tests run (default: the ones the diff touches).
     #[arg(short, long = "package")]
     packages: Vec<String>,
-    /// Folder of the Cargo workspace inside the repository.
-    #[arg(long, default_value = ".")]
-    cargo_dir: PathBuf,
+    /// Folder of the Cargo workspace inside the repository. Name it more than once to get
+    /// one report over several workspaces.
+    #[arg(long = "cargo-dir", default_value = ".")]
+    cargo_dirs: Vec<PathBuf>,
     /// Folder for the checkout, the build and scratch files.
     #[arg(long, env = "REDPROOF_HOME")]
     home: Option<PathBuf>,
@@ -64,8 +67,8 @@ struct Cli {
     /// Seconds one test gets at least without the change, before it counts as hanging.
     #[arg(long, default_value_t = 20)]
     least_timeout: u64,
-    /// Seconds for running tests, all together. Builds come on top. What is left without an
-    /// answer then is reported as such.
+    /// Seconds for running tests, all together, in each workspace. Builds come on top. What
+    /// is left without an answer then is reported as such.
     #[arg(long, default_value_t = 600)]
     limit: u64,
     /// Run only the new and changed tests.
@@ -122,46 +125,105 @@ fn run(cli: &Cli) -> Result<report::Report> {
         });
     }
 
-    let cargo_dir = snapshot.dir.join(&cli.cargo_dir);
-    let packages = if cli.packages.is_empty() {
-        let packages = touched_packages(&snapshot.dir, &cargo_dir, &files)?;
-        eprintln!("testing {} (-p to choose)", packages.join(", "));
-        packages
-    } else {
-        cli.packages.clone()
+    let targets = workspaces::choose(&snapshot.dir, &cli.cargo_dirs, &cli.packages, &files)?;
+    let saved = home.join("report.txt");
+    // One of an earlier run would be taken for this one's.
+    let _ = std::fs::remove_file(&saved);
+    eprintln!("results as they come: {}", saved.display());
+    let session = Session {
+        cli,
+        snapshot: &snapshot,
+        files: &files,
+        home: &home,
     };
-    let target = home.join("target");
-    let build = || build::build_tests(&snapshot.dir, &cargo_dir, &target, &packages, cli.jobs);
-    let built = build_instrumented(&snapshot, &mut changes, build);
-    snapshot.restore()?;
-    let runner = Runner {
-        binaries: built?,
-        threads: cli.test_threads.max(1),
-        scratch,
-        first_timeout: Duration::from_secs(cli.timeout),
-        least_timeout: Duration::from_secs(cli.least_timeout),
-    };
-    clock.lap("build");
+    let mut done: Option<report::Report> = None;
+    let mut tested = BTreeSet::new();
+    for (at, target) in targets.iter().enumerate() {
+        // Each workspace leaves out other changes, so each starts from all of them.
+        if at > 0 {
+            changes = read_changes(&snapshot, &files)?;
+        }
+        let with_done = |new: report::Report| match &done {
+            Some(done) => merge::merge(done.clone(), new),
+            None => new,
+        };
+        // For a run that gets killed. Not worth stopping for when it cannot be written.
+        let save = |draft: &report::Report| {
+            let _ = std::fs::write(&saved, with_done(draft.clone()).text());
+        };
+        let found = session
+            .check(target, std::mem::take(&mut changes), &mut clock, &save)
+            .with_context(|| format!("testing {}", target.packages.join(", ")))?;
+        tested.extend(found.tested);
+        done = Some(with_done(found.report));
+    }
+    let mut report = done.context("no workspace to test")?;
+    report.not_run_why = workspaces::reasons(&snapshot.dir, &report.not_run, &tested);
+    let _ = std::fs::write(&saved, report.text());
+    Ok(report)
+}
 
-    let base = snapshot.base.clone();
-    let report = judge::judge(
-        &runner,
-        &snapshot.dir,
-        changes,
-        judge::Scope {
-            base,
+/// What the checks in all the workspaces share.
+struct Session<'a> {
+    cli: &'a Cli,
+    snapshot: &'a Snapshot,
+    files: &'a [ChangedFile],
+    home: &'a Path,
+}
+
+struct Checked {
+    report: report::Report,
+    /// Folders of the packages whose tests ran.
+    tested: BTreeSet<PathBuf>,
+}
+
+impl Session<'_> {
+    fn check(
+        &self,
+        on: &workspaces::Target,
+        mut changes: Changes,
+        clock: &mut Clock,
+        save: &dyn Fn(&report::Report),
+    ) -> Result<Checked> {
+        let Session { cli, snapshot, .. } = self;
+        let target = self.home.join("target");
+        let build = || build::build_tests(&snapshot.dir, &on.dir, &target, &on.packages, cli.jobs);
+        let built = build_instrumented(snapshot, &mut changes, build);
+        snapshot.restore()?;
+        let runner = Runner {
+            binaries: built?,
+            threads: cli.test_threads.max(1),
+            scratch: self.home.join("scratch"),
+            first_timeout: Duration::from_secs(cli.timeout),
+            least_timeout: Duration::from_secs(cli.least_timeout),
+        };
+        clock.lap("build");
+
+        let scope = judge::Scope {
+            base: snapshot.base.clone(),
             quick: cli.quick,
             limit: Duration::from_secs(cli.limit),
-        },
-        &mut clock,
-        |new_tests| {
-            let old = old_code::build(&snapshot, &files, new_tests, build);
+        };
+        let old_code = |new_tests: &[NewTest]| {
+            let old = old_code::build(snapshot, self.files, new_tests, build);
             snapshot.restore()?;
             old
-        },
-    );
-    snapshot.restore()?;
-    report
+        };
+        let report = judge::judge(
+            &runner,
+            &snapshot.dir,
+            changes,
+            scope,
+            clock,
+            old_code,
+            save,
+        );
+        snapshot.restore()?;
+        Ok(Checked {
+            report: report?,
+            tested: runner.binaries.into_iter().map(|b| b.package_dir).collect(),
+        })
+    }
 }
 
 pub fn is_rust(file: &ChangedFile) -> bool {
@@ -309,26 +371,6 @@ fn guilty_sites(errors: &[CompileError], placed: &PlacedFiles) -> BTreeSet<usize
 
 pub fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
-}
-
-fn touched_packages(dir: &Path, cargo_dir: &Path, files: &[ChangedFile]) -> Result<Vec<String>> {
-    let packages = build::workspace_packages(cargo_dir)?;
-    let names: BTreeSet<String> = files
-        .iter()
-        .filter(|f| is_rust(f))
-        .filter_map(|file| {
-            let path = dir.join(file.name());
-            packages
-                .iter()
-                .filter(|p| path.starts_with(&p.dir))
-                .max_by_key(|p| p.dir.components().count())
-                .map(|p| p.name.clone())
-        })
-        .collect();
-    if names.is_empty() {
-        bail!("the change is outside the workspace packages: name the packages to test with -p");
-    }
-    Ok(names.into_iter().collect())
 }
 
 /// With LF line ends, as git stores them: a string over two lines must not look changed.

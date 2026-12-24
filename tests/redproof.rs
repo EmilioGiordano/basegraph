@@ -143,14 +143,17 @@ fn every_change_gets_its_verdict() {
     assert!(line(&report, " unproven:").starts_with("UNPROVEN"));
     assert!(line(&report, " unreached:").starts_with("UNREACHED"));
     assert!(line(&report, "NEW ").contains("1 functions"));
-    let unchecked = line(&report, "UNCHECKED");
-    assert!(unchecked.contains("signature changed: not_alone, signature"));
-    assert!(unchecked.contains("goes back only in calls_gone: gone"));
+    let unchecked = |needle: &str| line(&report, needle).starts_with("UNCHECKED src/lib.rs | ");
+    assert!(unchecked("signature changed: not_alone, signature"));
+    assert!(unchecked("goes back only in calls_gone: gone"));
+    assert!(line(&report, "redproof against").ends_with("; 4 changes without a check"));
+    let saved = std::fs::read_to_string(repo.0.join("home/report.txt")).expect("saved");
+    assert_eq!(saved.as_bytes(), output.stdout);
     assert!(line(&report, " calls_gone:").starts_with("PROVEN"));
     assert!(line(&report, " calls_gone:").contains("(with gone)"));
     assert!(report.contains("NEVER RED unproven_keeps_small_values"));
     assert!(line(&report, "NOT RUN").contains("tests/it.rs"));
-    assert!(line(&report, "NOT RUN").ends_with("package: skipped"));
+    assert!(line(&report, "NOT RUN").ends_with("ignored or left out by a cfg: skipped"));
     assert!(!report.contains("untouched"));
 
     let source = std::fs::read_to_string(repo.root().join("src/lib.rs")).expect("source");
@@ -679,6 +682,97 @@ fn a_run_that_takes_too_long_still_gives_a_report() {
     assert!(line(&report, " a:").starts_with("NO TIME"), "{report}");
     assert!(line(&report, " slow |").starts_with("UNCLEAR"), "{report}");
     assert!(report.contains("raise --limit"), "{report}");
+}
+
+#[test]
+fn answers_are_saved_while_the_run_goes_on() {
+    let repo = Repo::new("saved");
+    let lib = |n: u8| format!("pub fn a() -> u8 {{ {n} }}\npub fn b() -> u8 {{ {n} }}\n");
+    let slow =
+        "#[test] fn slow() { std::thread::sleep(std::time::Duration::from_secs(4)); demo::b(); }\n";
+    repo.write("src/lib.rs", &lib(1));
+    repo.write("tests/old.rs", slow);
+    repo.commit();
+    repo.write("src/lib.rs", &lib(2));
+    repo.write(
+        "tests/new.rs",
+        "#[test] fn two() { assert_eq!(demo::a(), 2); }\n",
+    );
+    let saved = repo.0.join("home/report.txt");
+    let (early, last) = std::thread::scope(|s| {
+        let run = s.spawn(|| repo.redproof());
+        let mut early = String::new();
+        while !run.is_finished() && !early.contains(" b:") {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            early = std::fs::read_to_string(&saved).unwrap_or_default();
+        }
+        (early, run.join().expect("run"))
+    });
+    assert!(line(&early, "UNFINISHED").contains("2 functions"));
+    assert!(line(&early, " a:").starts_with("PROVEN"), "{early}");
+    let last = text(&last);
+    assert!(!last.contains("UNFINISHED"), "{last}");
+    assert!(line(&last, " b:").starts_with("UNPROVEN"), "{last}");
+}
+
+#[test]
+fn two_workspaces_give_one_report() {
+    let repo = Repo::new("workspaces");
+    let crate_at = |name: &str, more: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{more}")
+    };
+    let depends = "[dependencies]\ninner = { path = \"vendor/inner\" }\n[workspace]\nexclude = [\"vendor\"]\n";
+    repo.write("Cargo.toml", &crate_at("demo", depends));
+    repo.write(
+        "vendor/inner/Cargo.toml",
+        &crate_at("inner", "[workspace]\n"),
+    );
+    let inner = |n: u8| {
+        format!("pub fn by_outer() -> u8 {{ {n} }}\npub fn by_inner() -> u8 {{ {n} }}\npub fn by_none() -> u8 {{ {n} }}\n")
+    };
+    let outer = |n: u8| format!("pub fn outer() -> u8 {{ inner::by_outer() + {n} }}\n");
+    repo.write("vendor/inner/src/lib.rs", &inner(1));
+    repo.write("src/lib.rs", &outer(1));
+    repo.commit();
+    repo.write("vendor/inner/src/lib.rs", &inner(2));
+    repo.write("src/lib.rs", &outer(2));
+    repo.write(
+        "tests/it.rs",
+        "#[test] fn four() { assert_eq!(demo::outer(), 4); }\n",
+    );
+    repo.write(
+        "vendor/inner/tests/it.rs",
+        "#[test] fn two() { assert_eq!(inner::by_inner(), 2); }\n",
+    );
+
+    let alone = text(&repo.redproof_with(&["-p", "demo"]));
+    assert!(
+        line(&alone, "NOT RUN").contains("add -p inner --cargo-dir vendor/inner: two"),
+        "{alone}"
+    );
+    assert!(line(&alone, " by_inner:").starts_with("UNREACHED"));
+
+    let dirs = ["--cargo-dir", ".", "--cargo-dir", "vendor/inner"];
+    let both = [&dirs[..], &["-p", "demo", "-p", "inner"]].concat();
+    for options in [&dirs[..], &both] {
+        let report = text(&repo.redproof_with(options));
+        assert!(
+            report.contains("4 functions to check, 2 tests run; 2 new tests, 2 fail"),
+            "{report}"
+        );
+        for name in [" outer:", " by_outer:", " by_inner:"] {
+            assert!(line(&report, name).starts_with("PROVEN"), "{report}");
+        }
+        assert!(
+            line(&report, " by_none:").starts_with("UNREACHED"),
+            "{report}"
+        );
+        assert!(!report.contains("NOT RUN"), "{report}");
+    }
+
+    let wrong = repo.redproof_with(&[&dirs[..], &["-p", "demo"]].concat());
+    assert_eq!(wrong.status.code(), Some(2));
+    assert!(text(&wrong).contains("no -p names a package in the workspace vendor/inner"));
 }
 
 #[test]
