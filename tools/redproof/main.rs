@@ -19,6 +19,7 @@ mod test_files;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -68,14 +69,17 @@ struct Cli {
     timings: bool,
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let report = run(&cli)?;
-    print!("{}", report.text());
-    if report.has_gaps() {
-        std::process::exit(1);
+fn main() -> ExitCode {
+    match run(&Cli::parse()) {
+        Ok(report) => {
+            print!("{}", report.text());
+            ExitCode::from(u8::from(report.has_gaps()))
+        }
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::from(2)
+        }
     }
-    Ok(())
 }
 
 fn run(cli: &Cli) -> Result<report::Report> {
@@ -196,7 +200,8 @@ fn read_changes(snapshot: &Snapshot, files: &[ChangedFile]) -> Result<Changes> {
 
 /// Text for people and settings of tools cannot turn a test red.
 fn matters_to_tests(path: &str) -> bool {
-    let hidden = path.starts_with('.') || path.contains("/.");
+    let hidden =
+        path.starts_with('.') || path.contains("/.") || path.contains("proptest-regressions/");
     let extension = Path::new(path).extension().and_then(|e| e.to_str());
     !hidden
         && !matches!(

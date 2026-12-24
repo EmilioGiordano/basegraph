@@ -1,6 +1,6 @@
 //! Turns test runs into a verdict for every change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -35,53 +35,91 @@ pub fn judge(
     old_code: impl FnOnce(&[NewTest]) -> Result<OldCode>,
 ) -> Result<Report> {
     let listed = runner.list()?;
-    let baselines = runner.baseline(&listed.cases)?;
-    clock.lap("tests with the change");
-    let bench = Bench {
-        runner,
-        cases: &listed.cases,
-        baselines: &baselines,
-    };
-    let green = |at: &usize| baselines[*at].outcome == Outcome::Pass;
-    let mut report = Report {
-        base,
-        tests_run: listed.cases.len(),
-        broken: (0..listed.cases.len())
-            .filter(|at| !green(at))
-            .map(|at| listed.cases[at].name.clone())
-            .collect(),
-        ..Report::default()
-    };
-
     let found: Vec<(NewTest, Vec<usize>)> = changes
         .new_tests
         .iter()
         .map(|t| (t.clone(), cases_of(root, t, runner, &listed)))
         .collect();
-    let new_cases: Vec<usize> = found
+    let is_new: BTreeSet<usize> = found.iter().flat_map(|(_, c)| c).copied().collect();
+    let mut bench = Bench {
+        runner,
+        cases: &listed.cases,
+        baselines: BTreeMap::new(),
+    };
+    bench.measure(is_new.iter().copied().collect())?;
+    let new_cases: Vec<usize> = is_new
         .iter()
-        .flat_map(|(_, cases)| cases)
         .copied()
-        .filter(green)
+        .filter(|at| bench.green(*at))
         .collect();
     let all_red: BTreeMap<usize, Red> = bench
         .red_without(ALL, &new_cases, usize::MAX)?
         .into_iter()
         .collect();
+    clock.lap("new tests");
 
+    // A test that calls new code and still passes may not even compile on the old one.
+    let is_missing = |s: &&Site| s.old == Old::Missing;
+    let missing: BTreeSet<usize> = changes
+        .sites
+        .iter()
+        .filter(is_missing)
+        .map(|s| s.id)
+        .collect();
+    let in_doubt = new_cases
+        .iter()
+        .any(|at| !all_red.contains_key(at) && !bench.baselines[at].reached.is_disjoint(&missing));
+
+    // New tests are the likely proof. All the others only run when that is not enough.
+    let mut verdicts = Vec::new();
     for site in changes.sites {
-        let mut reaching: Vec<usize> = (0..listed.cases.len())
-            .filter(|at| green(at) && baselines[*at].reached.contains(&site.id))
-            .collect();
-        // New tests are the likely proof, then the quick ones.
-        reaching.sort_by_key(|at| (!all_red.contains_key(at), baselines[*at].time));
+        let reaching = bench.reaching(&site, |at| all_red.contains_key(&at));
         let verdict = bench.verdict(&site, &reaching)?;
-        report.sites.push((site, verdict));
+        verdicts.push((site, verdict));
+    }
+    let settled = |v: &Verdict| matches!(v, Verdict::Proven(_) | Verdict::NewCode(1..));
+    if !verdicts.iter().all(|(_, v)| settled(v)) {
+        let others = (0..listed.cases.len()).filter(|at| !is_new.contains(at));
+        bench.measure(others.collect())?;
+        clock.lap("other tests with the change");
+        for (site, verdict) in verdicts.iter_mut().filter(|(_, v)| !settled(v)) {
+            let already = match verdict {
+                Verdict::Unproven(n) => *n,
+                _ => 0,
+            };
+            let mut others = bench.reaching(site, |_| true);
+            others.retain(|at| !is_new.contains(at));
+            let second = bench.verdict(site, &others)?;
+            *verdict = match (second, &verdict) {
+                (Verdict::Proven(by), _) => Verdict::Proven(by),
+                (Verdict::Unproven(_), Verdict::Hangs(_)) => continue,
+                (Verdict::Unproven(n), _) => Verdict::Unproven(n + already),
+                (Verdict::Unreached | Verdict::NewCode(0), _) => continue,
+                (other, _) => other,
+            };
+        }
     }
     clock.lap("tests without each change");
 
+    let matters = |at: &usize| {
+        let reached = bench.baselines.get(at).map(|b| &b.reached);
+        is_new.contains(at) || reached.is_some_and(|r| !r.is_empty())
+    };
+    let failing = bench.baselines.keys().filter(|at| !bench.green(**at));
+    let mut report = Report {
+        base,
+        tests_run: bench.baselines.len(),
+        broken: failing
+            .filter(|at| matters(at))
+            .map(|at| listed.cases[*at].name.clone())
+            .collect(),
+        sites: verdicts,
+        ..Report::default()
+    };
+
     // With every change behind a switch, all of them off is the old code already.
-    let second = if changes.fixed.is_empty() || new_cases.is_empty() {
+    let switched_is_enough = changes.fixed.is_empty() && !in_doubt;
+    let second = if switched_is_enough || new_cases.is_empty() {
         None
     } else {
         Some(old_code(&changes.new_tests)?)
@@ -93,7 +131,7 @@ pub fn judge(
                 .new_tests
                 .push((test.path.clone(), TestVerdict::NotRun));
         }
-        for at in cases.iter().filter(|at| green(at)) {
+        for at in cases.iter().filter(|at| bench.green(**at)) {
             let switched = all_red.get(at).copied().unwrap_or(Red::No);
             let verdict = match &old {
                 None => plain(switched),
@@ -167,10 +205,32 @@ fn cases_of(root: &Path, test: &NewTest, runner: &Runner, listed: &Listed) -> Ve
 struct Bench<'a> {
     runner: &'a Runner,
     cases: &'a [TestCase],
-    baselines: &'a [Baseline],
+    baselines: BTreeMap<usize, Baseline>,
 }
 
 impl Bench<'_> {
+    /// Runs these tests with the change in place and notes what they reach.
+    fn measure(&mut self, tests: Vec<usize>) -> Result<()> {
+        let cases: Vec<TestCase> = tests.iter().map(|at| self.cases[*at].clone()).collect();
+        let measured = self.runner.baseline(&cases)?;
+        self.baselines.extend(tests.into_iter().zip(measured));
+        Ok(())
+    }
+
+    fn green(&self, at: usize) -> bool {
+        self.baselines
+            .get(&at)
+            .is_some_and(|b| b.outcome == Outcome::Pass)
+    }
+
+    /// The measured tests that pass and run `site`: the `first` ones, then the quick ones.
+    fn reaching(&self, site: &Site, first: impl Fn(usize) -> bool) -> Vec<usize> {
+        let runs_it = |at: &usize| self.green(*at) && self.baselines[at].reached.contains(&site.id);
+        let mut found: Vec<usize> = self.baselines.keys().copied().filter(runs_it).collect();
+        found.sort_by_key(|at| (!first(*at), self.baselines[at].time));
+        found
+    }
+
     fn verdict(&self, site: &Site, reaching: &[usize]) -> Result<Verdict> {
         if site.old == Old::Missing {
             return Ok(Verdict::NewCode(reaching.len()));
@@ -240,7 +300,7 @@ impl Bench<'_> {
     }
 
     fn limit(&self, at: usize) -> Duration {
-        (self.baselines[at].time * 10).max(self.runner.least_timeout)
+        (self.baselines[&at].time * 10).max(self.runner.least_timeout)
     }
 }
 

@@ -175,7 +175,7 @@ fn a_change_that_does_not_compile_is_an_error() {
         "pub fn a() -> u8 { 2 }\npub struct B(Missing);\n",
     );
     let output = repo.redproof();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(
         text(&output).contains("does not compile"),
         "{}",
@@ -298,4 +298,31 @@ fn the_repository_is_left_as_it_was() {
         "{report}"
     );
     assert!(!report.contains(" a "));
+}
+
+#[test]
+fn new_code_is_judged_on_the_old_code_and_not_broken_on_purpose() {
+    let repo = Repo::new("new_code");
+    repo.write(
+        "src/lib.rs",
+        "pub struct Guard;\npub fn open() -> u8 { let _g = Guard; 1 }\n",
+    );
+    repo.commit();
+    repo.write(
+        "src/lib.rs",
+        "pub struct Guard;\nimpl Drop for Guard { fn drop(&mut self) {} }
+pub fn open() -> u8 { let _g = Guard; 1 }\npub fn extra() -> u8 { 2 }\n",
+    );
+    repo.write(
+        "tests/it.rs",
+        "#[test] fn open_gives_one() { assert_eq!(demo::open(), 1); }
+#[test] fn extra_gives_two() { assert_eq!(demo::extra(), 2); }\n",
+    );
+    let report = text(&repo.redproof());
+    // The new `drop` runs in this test, and yet the old code passes it.
+    assert!(
+        line(&report, "NEVER RED").contains("open_gives_one"),
+        "{report}"
+    );
+    assert!(report.contains("0 fail on the old code, 1 do not compile on it"));
 }

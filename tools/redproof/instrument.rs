@@ -28,16 +28,14 @@ pub fn instrument(source: &str, sites: &[&Site]) -> (String, Vec<Placed>) {
         let body = &site.function.body;
         out.push_str(&source[from..body.start]);
         let first = line_count(&out);
-        let old = match &site.old {
-            Old::Body(text) => text.as_str(),
-            Old::Missing => "{ ::std::panic!(\"redproof: this function did not exist\") }",
-        };
+        let (switch, new) = (switch(site.id), &source[body.clone()]);
         // The current body goes first so that its line numbers stay true.
-        out.push_str(&format!(
-            "{{ if !{} {} else {old} }}",
-            switch(site.id),
-            &source[body.clone()]
-        ));
+        out.push_str(&match &site.old {
+            Old::Body(old) => format!("{{ if !{switch} {new} else {old} }}"),
+            // Only noted. Breaking it on purpose would turn tests red that the old code,
+            // which never called it, would pass.
+            Old::Missing => format!("{{ let _ = {switch}; {new} }}"),
+        });
         placed.push(Placed {
             site: site.id,
             lines: first..line_count(&out) + 1,
@@ -87,7 +85,7 @@ mod tests {
         );
         syn::parse_file(&text).unwrap();
         assert!(text.contains("    1\n") && text.contains("    2\n"));
-        assert!(text.contains("did not exist"));
+        assert!(text.contains("let _ = "));
         assert_eq!(placed[0].lines, 1..6);
         assert_eq!(placed.len(), 2);
     }

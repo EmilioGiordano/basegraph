@@ -13,7 +13,7 @@ pub enum Verdict {
     /// This many tests run the change and all pass without it.
     Unproven(usize),
     Unreached,
-    /// A function that did not exist, run by this many tests.
+    /// A function that did not exist, run by at least this many tests.
     NewCode(usize),
 }
 
@@ -81,7 +81,7 @@ impl Report {
                 ),
                 Verdict::Unreached => line("UNREACHED", &place, "no test runs it"),
                 Verdict::NewCode(0) => line("UNREACHED", &place, "new, no test runs it"),
-                Verdict::NewCode(n) => line("NEW", &place, &format!("run by {n} tests")),
+                Verdict::NewCode(n) => line("NEW", &place, &format!("run by {n} or more tests")),
             }
         }
         for fixed in &self.fixed {

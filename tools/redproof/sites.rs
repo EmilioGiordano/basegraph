@@ -9,7 +9,7 @@ use crate::revive::{rebound, Revivals};
 pub enum Old {
     /// The block as it was before the change.
     Body(String),
-    /// The function did not exist: arming the site makes it panic.
+    /// The function did not exist, so there is nothing to go back to.
     Missing,
 }
 
