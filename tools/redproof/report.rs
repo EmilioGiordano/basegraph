@@ -101,6 +101,21 @@ impl Report {
                 "NOT RUN   {test} | new test, ignored or outside these packages"
             );
         }
+        out.push_str(self.legend());
         out
+    }
+
+    /// Only when a verdict could be read as a fault that it is not.
+    fn legend(&self) -> &'static str {
+        let unproven = |(_, v): &(Site, Verdict)| matches!(v, Verdict::Unproven(_));
+        match (
+            self.sites.iter().any(unproven),
+            !self.never_red.is_empty(),
+        ) {
+            (true, true) => "UNPROVEN is expected of refactors and speed-ups, NEVER RED of tests that guard behaviour the change keeps. Otherwise a test is missing. Property tests ran with one seed.\n",
+            (true, false) => "UNPROVEN is expected of refactors and speed-ups. Otherwise a test is missing. Property tests ran with one seed.\n",
+            (false, true) => "NEVER RED is expected of tests that guard behaviour the change keeps. Otherwise the test proves nothing. Property tests ran with one seed.\n",
+            (false, false) => "",
+        }
     }
 }

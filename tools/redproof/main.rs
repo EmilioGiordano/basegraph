@@ -43,6 +43,9 @@ struct Cli {
     /// Packages whose tests run (default: the ones the diff touches).
     #[arg(short, long = "package")]
     packages: Vec<String>,
+    /// Folder of the Cargo workspace inside the repository.
+    #[arg(long, default_value = "")]
+    cargo_dir: PathBuf,
     /// Folder for the checkout, the build and scratch files.
     #[arg(long, env = "REDPROOF_HOME")]
     home: Option<PathBuf>,
@@ -84,6 +87,9 @@ fn run(cli: &Cli) -> Result<report::Report> {
     };
     let scratch = home.join("scratch");
     std::fs::create_dir_all(&scratch).context("creating the scratch folder")?;
+    // Held until the end: a second run in the same folder would swap files under this build.
+    let lock = std::fs::File::create(home.join("lock")).context("creating the lock file")?;
+    lock.lock().context("waiting for another redproof")?;
     let checkout = cli.checkout.clone().unwrap_or_else(|| home.join("tree"));
     let target = cli
         .target_dir
@@ -102,12 +108,15 @@ fn run(cli: &Cli) -> Result<report::Report> {
     }
     clock.lap("snapshot and diff");
 
+    let cargo_dir = snapshot.dir.join(&cli.cargo_dir);
     let packages = if cli.packages.is_empty() {
-        touched_packages(&snapshot.dir, &diff.files)?
+        touched_packages(&snapshot.dir, &cargo_dir, &diff.files)?
     } else {
         cli.packages.clone()
     };
-    let built = build_instrumented(&snapshot, &mut diff, &packages, &target, cli.jobs);
+    let built = build_instrumented(&snapshot, &mut diff, |dir| {
+        build::build_tests(dir, &cargo_dir, &target, &packages, cli.jobs)
+    });
     // The checkout never keeps instrumented files, whatever happened to the build.
     snapshot.restore()?;
     let binaries = built?;
@@ -170,14 +179,12 @@ fn read_diff(snapshot: &Snapshot) -> Result<Diff> {
 fn build_instrumented(
     snapshot: &Snapshot,
     diff: &mut Diff,
-    packages: &[String],
-    target: &Path,
-    jobs: Option<usize>,
+    build: impl Fn(&Path) -> Result<Build>,
 ) -> Result<Vec<TestBinary>> {
     loop {
         snapshot.restore()?;
         let placed = write_instrumented(&snapshot.dir, &diff.changes)?;
-        let errors = match build::build_tests(&snapshot.dir, target, packages, jobs)? {
+        let errors = match build(&snapshot.dir)? {
             Build::Ready(binaries) => return Ok(binaries),
             Build::Failed(errors) => errors,
         };
@@ -244,8 +251,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-fn touched_packages(dir: &Path, files: &[String]) -> Result<Vec<String>> {
-    let packages = build::workspace_packages(dir)?;
+fn touched_packages(dir: &Path, cargo_dir: &Path, files: &[String]) -> Result<Vec<String>> {
+    let packages = build::workspace_packages(cargo_dir)?;
     let names: BTreeSet<String> = files
         .iter()
         .filter_map(|file| {

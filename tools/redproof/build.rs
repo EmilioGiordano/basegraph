@@ -59,7 +59,9 @@ pub fn workspace_packages(dir: &Path) -> Result<Vec<Package>> {
         .collect())
 }
 
+/// `root` is the checkout and `dir` the Cargo workspace in it.
 pub fn build_tests(
+    root: &Path,
     dir: &Path,
     target_dir: &Path,
     packages: &[String],
@@ -90,7 +92,7 @@ pub fn build_tests(
     }
     let errors: Vec<CompileError> = messages
         .iter()
-        .filter_map(|m| compile_error(dir, m))
+        .filter_map(|m| compile_error(&[root, dir], m))
         .collect();
     if errors.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -111,7 +113,7 @@ fn test_binary(message: &Value) -> Option<TestBinary> {
     })
 }
 
-fn compile_error(root: &Path, message: &Value) -> Option<CompileError> {
+fn compile_error(roots: &[&Path], message: &Value) -> Option<CompileError> {
     let diagnostic = &message["message"];
     if message["reason"] != "compiler-message" || diagnostic["level"] != "error" {
         return None;
@@ -128,8 +130,10 @@ fn compile_error(root: &Path, message: &Value) -> Option<CompileError> {
         .filter_map(|s| {
             let name = s["file_name"].as_str()?;
             // rustc names files from the workspace root, or from the package outside of it.
-            let path = [root.join(name), package.join(name)]
-                .into_iter()
+            let path = roots
+                .iter()
+                .chain([&package])
+                .map(|r| r.join(name))
                 .find(|p| p.exists())?;
             let first = s["line_start"].as_u64()? as usize;
             let last = s["line_end"].as_u64()? as usize;
@@ -165,6 +169,6 @@ mod tests {
     fn a_summary_without_spans_is_not_an_error_of_its_own() {
         let message = json!({"reason": "compiler-message", "manifest_path": "/w/Cargo.toml",
             "message": {"level": "error", "message": "aborting", "spans": []}});
-        assert!(compile_error(Path::new("/w"), &message).is_none());
+        assert!(compile_error(&[Path::new("/w")], &message).is_none());
     }
 }

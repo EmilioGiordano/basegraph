@@ -154,6 +154,13 @@ fn command(binary: &TestBinary) -> Command {
     // cargo runs tests from the package folder, and tests look for fixtures there.
     cmd.current_dir(&binary.package_dir)
         .env("CARGO_MANIFEST_DIR", &binary.package_dir);
+    // The same cases with and without the change, or luck would decide the verdict. A failure
+    // is expected here: shrinking it or writing it down for later is wasted work.
+    if std::env::var_os("PROPTEST_RNG_SEED").is_none() {
+        cmd.env("PROPTEST_RNG_SEED", "1");
+    }
+    cmd.env("PROPTEST_MAX_SHRINK_ITERS", "0")
+        .env("PROPTEST_DISABLE_FAILURE_PERSISTENCE", "true");
     cmd
 }
 
