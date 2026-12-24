@@ -26,6 +26,8 @@ Then one line for each thing to know, `TAG subject | note`. New tests come first
 - `NEW`: how many functions did not exist and are run by tests. That is all it says of them.
 - `TIMEOUT`: without the change the test does not finish. An endless loop that was fixed, or
   only slower old code: read it.
+- `not tried, in files or modules it does not have`, only in the first line of `--tests-only`:
+  the old code has no place for these new tests.
 - `NEVER RED`: a new or changed test that passes on the old code. Right for a guard of
   behaviour that stays. Otherwise it proves nothing.
 - `UNCHECKED`: no switch takes this change out everywhere. No verdict on it, but the new tests
@@ -48,6 +50,9 @@ when there is no report, with the reason on stderr.
   of dependents count only when named.
 - `--quick`: builds and runs only the new and changed tests. For a fix with its tests, in a
   package whose other tests are slow or many.
+- `--tests-only`: only whether each new test fails on the old code, with one build instead of
+  two. For the time when the tests are being written. It takes for granted that they pass with
+  the change, and does not say which functions lack a test: run `--quick` for that at the end.
 - `--limit <seconds>`: time for running tests in each workspace, 600 by default. Builds come
   on top. What has no answer by then is reported as such.
 - `--cargo-dir <folder>`: the Cargo workspace, when it is not at the root of the repository.

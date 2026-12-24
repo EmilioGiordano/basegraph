@@ -560,6 +560,51 @@ fn quick_runs_only_the_new_tests() {
 }
 
 #[test]
+fn tests_only_tells_what_the_new_tests_do_on_the_old_code() {
+    let repo = Repo::new("tests_only");
+    repo.write("src/lib.rs", "pub fn a() -> u8 { 1 }\n");
+    repo.commit();
+    repo.write(
+        "src/lib.rs",
+        "pub fn a() -> u8 { 2 }\npub fn b() -> u8 { 3 }\npub mod fresh;\n",
+    );
+    let none = repo.redproof_with(&["--tests-only"]);
+    assert_eq!(none.status.code(), Some(1));
+    assert!(text(&none).contains("No test was added or changed."));
+
+    repo.write(
+        "src/fresh.rs",
+        "#[cfg(test)] mod tests { #[test] fn homeless() { assert_eq!(crate::a(), 2); } }\n",
+    );
+    repo.write(
+        "tests/it.rs",
+        "#[test] fn two() { assert_eq!(demo::a(), 2); }\n#[test] fn three() { assert_eq!(demo::b(), 3); }\n",
+    );
+    let good = repo.redproof_with(&["--tests-only"]);
+    let report = text(&good);
+    assert_eq!(good.status.code(), Some(0), "{report}");
+    assert!(
+        report.contains("new tests only; 3 new tests, 1 fail on the old code, 1 do not compile on it, 1 not tried"),
+        "{report}"
+    );
+    assert!(!report.contains("PROVEN"), "{report}");
+
+    repo.write(
+        "tests/more.rs",
+        "#[test] fn small() { assert!(demo::a() < 9); }\n#[test] #[ignore] fn skipped() {}\n",
+    );
+    let bad = repo.redproof_with(&["--tests-only"]);
+    let report = text(&bad);
+    assert_eq!(bad.status.code(), Some(1), "{report}");
+    assert!(
+        line(&report, " small |").starts_with("NEVER RED"),
+        "{report}"
+    );
+    assert!(line(&report, "skipped").starts_with("NOT RUN"), "{report}");
+    assert!(!report.contains("UNCLEAR"), "{report}");
+}
+
+#[test]
 fn quick_finds_a_test_in_a_module_that_a_macro_declares() {
     let repo = Repo::new("quick_macro");
     let hidden = "macro_rules! file { ($name:ident) => { mod $name; } }\nfile!(hidden);\n";
@@ -807,6 +852,12 @@ fn two_workspaces_give_one_report() {
         );
         assert!(!report.contains("NOT RUN"), "{report}");
     }
+
+    let tests = text(&repo.redproof_with(&[&dirs[..], &["--tests-only"]].concat()));
+    assert!(
+        tests.contains("new tests only; 2 new tests, 2 fail on the old code\n"),
+        "{tests}"
+    );
 
     let wrong = repo.redproof_with(&[&dirs[..], &["-p", "demo"]].concat());
     assert_eq!(wrong.status.code(), Some(2));

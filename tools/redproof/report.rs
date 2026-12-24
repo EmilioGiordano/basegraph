@@ -31,6 +31,8 @@ pub enum TestVerdict {
     NeedsChange,
     /// It runs new code from a file or module that the old code does not have.
     NewPlace,
+    /// Its file or module is not in the old code. Nothing more is known.
+    Homeless,
     NeverRed,
     /// Why the old code cannot tell.
     Unclear(&'static str),
@@ -46,6 +48,8 @@ pub struct Report {
     pub tests_run: usize,
     /// Only the new tests ran.
     pub quick: bool,
+    /// Only the old code was built, to see what the new tests do on it.
+    pub tests_only: bool,
     pub sites: Vec<(Site, Verdict)>,
     pub fixed: Vec<Fixed>,
     pub new_tests: Vec<(String, TestVerdict)>,
@@ -66,14 +70,19 @@ impl Report {
     pub fn has_gaps(&self) -> bool {
         let gap = |v: &Verdict| !matches!(v, Verdict::Proven(_) | Verdict::NewCode(1..));
         let test_gap = |v: &TestVerdict| {
-            use TestVerdict::{NeedsChange, NewPlace, Red};
-            !matches!(v, Red | NeedsChange | NewPlace)
+            use TestVerdict::{Homeless, NeedsChange, NewPlace, Red};
+            !matches!(v, Red | NeedsChange | NewPlace | Homeless)
         };
         self.sites.iter().any(|(_, v)| gap(v))
             || self.new_tests.iter().any(|(_, v)| test_gap(v))
             || !self.not_run.is_empty()
             || !self.broken.is_empty()
             || !self.fixed.is_empty()
+            || self.lacks_tests()
+    }
+
+    fn lacks_tests(&self) -> bool {
+        self.tests_only && self.new_tests.is_empty() && self.not_run.is_empty()
     }
 
     pub fn text(&self) -> String {
@@ -88,7 +97,10 @@ impl Report {
     fn test_lines(&self, out: &mut String) {
         for (test, verdict) in &self.new_tests {
             let (tag, note) = match verdict {
-                TestVerdict::Red | TestVerdict::NeedsChange | TestVerdict::NewPlace => continue,
+                TestVerdict::Red
+                | TestVerdict::NeedsChange
+                | TestVerdict::NewPlace
+                | TestVerdict::Homeless => continue,
                 TestVerdict::Hangs => ("TIMEOUT", "does not finish on the old code"),
                 TestVerdict::NeverRed => ("NEVER RED", "passes on the old code"),
                 TestVerdict::Unclear(why) => ("UNCLEAR", *why),
@@ -200,16 +212,27 @@ impl Report {
         }
         let count =
             |wanted: TestVerdict| self.new_tests.iter().filter(|(_, v)| *v == wanted).count();
+        let scope = if self.tests_only {
+            "new tests only".to_string()
+        } else {
+            let functions = self.sites.len();
+            format!(
+                "{functions} functions to check, {} tests run",
+                self.tests_run
+            )
+        };
         let mut out = format!(
-            "redproof against {base}: {} functions to check, {} tests run; {} new tests, {} fail on the old code",
-            self.sites.len(),
-            self.tests_run,
+            "redproof against {base}: {scope}; {} new tests, {} fail on the old code",
             self.new_tests.len() + self.not_run.len(),
             count(TestVerdict::Red),
         );
         for (verdict, what) in [
             (TestVerdict::NeedsChange, "do not compile on it"),
             (TestVerdict::NewPlace, "test new files or modules"),
+            (
+                TestVerdict::Homeless,
+                "not tried, in files or modules it does not have",
+            ),
         ] {
             let tests = count(verdict);
             if tests > 0 {
@@ -229,6 +252,12 @@ impl Report {
             out.push_str(
                 "--quick: only the new tests ran, others may run or prove the functions.\n",
             );
+        }
+        if self.tests_only {
+            out.push_str("--tests-only: takes for granted that the new tests pass with the change. Which functions lack a test, --quick tells.\n");
+        }
+        if self.lacks_tests() {
+            out.push_str("No test was added or changed.\n");
         }
         let any = |is_it: fn(&Verdict) -> bool| self.sites.iter().any(|(_, v)| is_it(v));
         if self.cut {

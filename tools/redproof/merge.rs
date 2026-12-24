@@ -27,6 +27,7 @@ pub fn merge(first: Report, second: Report) -> Report {
         unfinished: first.unfinished || second.unfinished,
         tests_run: first.tests_run + second.tests_run,
         quick: first.quick || second.quick,
+        tests_only: first.tests_only || second.tests_only,
         sites,
         fixed,
         new_tests: [first.new_tests, second.new_tests].concat(),

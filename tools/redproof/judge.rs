@@ -6,15 +6,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::build::TestBinary;
 use crate::instrument::ALL;
 use crate::old_code::OldCode;
+use crate::old_runner::{OldRunner, NO_TIME};
 use crate::report::{Report, TestVerdict, Verdict};
 use crate::runner::{Baseline, Limit, Listed, Outcome, Runner, TestCase};
 use crate::sites::{Changes, NewTest, Old, Site};
 use crate::test_files::Modules;
 use crate::Clock;
-
-const NO_TIME: TestVerdict = TestVerdict::Unclear("the time was over first");
 
 /// How a test takes the loss of a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +146,10 @@ pub fn judge(
                 (Some(Outcome::Fail | Outcome::TimedOut), _) => TestVerdict::Flaky,
                 (Some(Outcome::Pass), Some(old)) => {
                     let runs_new_code = !bench.baselines[&at].reached.is_disjoint(&missing);
-                    old.verdict(&test, &bench, at, runs_new_code)?
+                    {
+                        let (case, home) = bench.case(at);
+                        old.verdict(&test, case, home, bench.timeout(at) * 3, runs_new_code)?
+                    }
                 }
                 (Some(Outcome::Pass), None) => match all_red.get(&at) {
                     None if without_all.cut => NO_TIME,
@@ -168,7 +171,7 @@ pub fn judge(
         || report.new_tests.iter().any(|(_, v)| *v == NO_TIME)
         || judged.iter().any(|j| j.verdict == Verdict::Cut);
     report.sites = judged.into_iter().map(|j| (j.site, j.verdict)).collect();
-    if let Some(OldCode::Impossible(why)) = old.map(|o| o.built) {
+    if let Some(OldCode::Impossible(why)) = old.map(OldRunner::into_built) {
         report.old_code_error = Some(why);
     }
     report.unfinished = false;
@@ -256,7 +259,10 @@ fn doubt(
     for (place, at) in one.failed.iter().enumerate() {
         let passes = match (on_old.get(at), old) {
             (Some(verdict), _) => *verdict == TestVerdict::NeverRed,
-            (None, Some(old)) => old.passes(bench, *at)?,
+            (None, Some(old)) => {
+                let (case, home) = bench.case(*at);
+                old.passes(case, home, bench.timeout(*at) * 3)?
+            }
             (None, None) if beyond_switches => false,
             (None, None) => bench.run(*at, Some(ALL), bench.timeout(*at))? == Outcome::Pass,
         };
@@ -286,7 +292,7 @@ fn plain(red: Red) -> TestVerdict {
 
 /// The harness names of the new tests: several for one that is parametrized, or when more
 /// than one module has its file.
-fn find_cases(
+pub fn find_cases(
     root: &Path,
     tests: &[NewTest],
     runner: &Runner,
@@ -334,6 +340,12 @@ impl Bench<'_> {
         let measured = self.runner.baseline(&cases, self.end)?;
         self.baselines.extend(tests.into_iter().zip(measured));
         Ok(())
+    }
+
+    /// A test and the program it is in.
+    fn case(&self, at: usize) -> (&TestCase, &TestBinary) {
+        let case = &self.cases[at];
+        (case, &self.runner.binaries[case.binary])
     }
 
     fn cut_short(&self) -> bool {
@@ -477,113 +489,5 @@ impl Bench<'_> {
 
     fn timeout(&self, at: usize) -> Duration {
         (self.baselines[&at].time * 10).max(self.runner.least_timeout)
-    }
-}
-
-/// The new tests on top of the old code.
-struct OldRunner {
-    built: OldCode,
-    runner: Runner,
-    cases: Vec<TestCase>,
-    end: Instant,
-}
-
-impl OldRunner {
-    fn new(built: OldCode, like: &Runner, end: Instant) -> Result<Self> {
-        let binaries = match &built {
-            OldCode::Built(built) => built.binaries.clone(),
-            OldCode::Impossible(_) => Vec::new(),
-        };
-        let runner = Runner {
-            binaries,
-            threads: 1,
-            scratch: like.scratch.clone(),
-            first_timeout: like.first_timeout,
-            least_timeout: like.least_timeout,
-        };
-        let cases = runner.list()?.cases;
-        Ok(Self {
-            built,
-            runner,
-            cases,
-            end,
-        })
-    }
-
-    /// A test under the name and the target it has with the change.
-    fn find(&self, bench: &Bench, at: usize) -> Option<&TestCase> {
-        let wanted = &bench.cases[at];
-        let home = &bench.runner.binaries[wanted.binary];
-        self.cases.iter().find(|c| {
-            let binary = &self.runner.binaries[c.binary];
-            c.name == wanted.name && binary.source == home.source
-        })
-    }
-
-    fn run(&self, case: &TestCase, timeout: Duration) -> Result<Outcome> {
-        let limit = Limit {
-            timeout,
-            end: self.end,
-        };
-        self.runner.run(case, None, None, limit)
-    }
-
-    /// Whether a test that the change did not touch is known to pass on the old code.
-    fn passes(&self, bench: &Bench, at: usize) -> Result<bool> {
-        if !matches!(&self.built, OldCode::Built(built) if !built.new_manifest) {
-            return Ok(false);
-        }
-        match self.find(bench, at) {
-            Some(case) => Ok(self.run(case, bench.timeout(at) * 3)? == Outcome::Pass),
-            None => Ok(false),
-        }
-    }
-
-    fn verdict(
-        &self,
-        test: &NewTest,
-        bench: &Bench,
-        at: usize,
-        runs_new_code: bool,
-    ) -> Result<TestVerdict> {
-        let OldCode::Built(built) = &self.built else {
-            return Ok(TestVerdict::Unclear("the old code does not build with it"));
-        };
-        if built.uncompilable.contains(test) {
-            return Ok(TestVerdict::NeedsChange);
-        }
-        if built.homeless.contains(test) {
-            return Ok(if runs_new_code {
-                TestVerdict::NewPlace
-            } else {
-                TestVerdict::Unclear("in a new file or module, and runs no new function")
-            });
-        }
-        if built.taken_along.contains(test) {
-            return Ok(TestVerdict::Unclear(
-                "in a macro call that does not compile on the old code",
-            ));
-        }
-        let Some(case) = self.find(bench, at) else {
-            return Ok(TestVerdict::Unclear(
-                "not found under this name in the old code",
-            ));
-        };
-        // It passed twice with the change, the second time alone as here. The build with the
-        // change is gone by now, so a third failure stands in for one more pass.
-        for _ in 0..3 {
-            match self.run(case, bench.timeout(at) * 3)? {
-                Outcome::Pass if built.new_manifest => {
-                    return Ok(TestVerdict::Unclear(
-                        "passes on the old code, but with the new Cargo.toml or Cargo.lock",
-                    ))
-                }
-                Outcome::Pass => return Ok(TestVerdict::NeverRed),
-                Outcome::TimedOut => return Ok(TestVerdict::Hangs),
-                Outcome::Cut => return Ok(NO_TIME),
-                Outcome::Fail => {}
-            }
-        }
-        Ok(TestVerdict::Red)
     }
 }

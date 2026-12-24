@@ -11,6 +11,7 @@ mod instrument;
 mod judge;
 mod merge;
 mod old_code;
+mod old_runner;
 mod report;
 mod revive;
 mod runner;
@@ -30,7 +31,7 @@ use clap::Parser;
 use build::{Build, CompileError, TestBinary};
 use instrument::Placed;
 use runner::Runner;
-use sites::{Changes, NewTest, Old, Site};
+use sites::{Changes, Fixed, NewTest, Old, Site};
 use snapshot::{ChangedFile, Snapshot};
 
 #[derive(Parser)]
@@ -74,6 +75,9 @@ struct Cli {
     /// Build and run only the new and changed tests.
     #[arg(long)]
     quick: bool,
+    /// Only tell whether the new and changed tests fail on the old code, with a single build.
+    #[arg(long, conflicts_with = "quick")]
+    tests_only: bool,
     /// Print where the time went to stderr.
     #[arg(long)]
     timings: bool,
@@ -151,9 +155,12 @@ fn run(cli: &Cli) -> Result<report::Report> {
         let save = |draft: &report::Report| {
             let _ = std::fs::write(&saved, with_done(draft.clone()).text());
         };
-        let found = session
-            .check(target, std::mem::take(&mut changes), &mut clock, &save)
-            .with_context(|| format!("testing {}", target.packages.join(", ")))?;
+        let changes = std::mem::take(&mut changes);
+        let found = match cli.tests_only {
+            true => session.check_tests(target, &changes, &mut clock, &save),
+            false => session.check(target, changes, &mut clock, &save),
+        };
+        let found = found.with_context(|| format!("testing {}", target.packages.join(", ")))?;
         tested.extend(found.tested);
         done = Some(with_done(found.report));
     }
@@ -186,31 +193,14 @@ impl Session<'_> {
         save: &dyn Fn(&report::Report),
     ) -> Result<Checked> {
         let Session { cli, snapshot, .. } = self;
-        let target = self.home.join("target");
         let programs = match cli.quick {
             true => on.programs(&snapshot.dir, &changes.new_tests),
             false => None,
         };
-        let build = || {
-            let programs = programs.as_deref();
-            build::build_tests(
-                &snapshot.dir,
-                &on.dir,
-                &target,
-                &on.packages,
-                programs,
-                cli.jobs,
-            )
-        };
+        let build = || self.build(on, programs.as_deref());
         let built = build_instrumented(snapshot, &mut changes, build);
         snapshot.restore()?;
-        let runner = Runner {
-            binaries: built?,
-            threads: cli.test_threads.max(1),
-            scratch: self.home.join("scratch"),
-            first_timeout: Duration::from_secs(cli.timeout),
-            least_timeout: Duration::from_secs(cli.least_timeout),
-        };
+        let runner = self.runner(built?);
         clock.lap("build");
 
         let scope = judge::Scope {
@@ -237,6 +227,59 @@ impl Session<'_> {
             report: report?,
             tested: on.package_dirs(&runner.binaries),
         })
+    }
+
+    /// Builds nothing but the old code with the new tests.
+    fn check_tests(
+        &self,
+        on: &workspaces::Target,
+        changes: &Changes,
+        clock: &mut Clock,
+        save: &dyn Fn(&report::Report),
+    ) -> Result<Checked> {
+        let Session { cli, snapshot, .. } = self;
+        let new_tests = &changes.new_tests;
+        let programs = on.programs(&snapshot.dir, new_tests);
+        let build = || self.build(on, programs.as_deref());
+        let old = old_code::build(snapshot, self.files, new_tests, build);
+        snapshot.restore()?;
+        let old = old?;
+        clock.lap("build");
+        let tested = on.package_dirs(match &old {
+            old_code::OldCode::Built(built) => &built.binaries,
+            old_code::OldCode::Impossible(_) => &[],
+        });
+        let end = Instant::now() + Duration::from_secs(cli.limit);
+        let old = old_runner::OldRunner::new(old, &self.runner(Vec::new()), end)?;
+        let mut report = old.new_tests(&snapshot.dir, new_tests, &tested)?;
+        clock.lap("new tests on the old code");
+        report.base = snapshot.base.clone();
+        // Tests that a macro makes have no name to look for.
+        let unseen = |f: &&Fixed| f.reason.contains("tests that have no name here");
+        report.fixed = changes.fixed.iter().filter(unseen).cloned().collect();
+        save(&report);
+        Ok(Checked { report, tested })
+    }
+
+    fn build(&self, on: &workspaces::Target, programs: Option<&[build::Program]>) -> Result<Build> {
+        build::build_tests(
+            &self.snapshot.dir,
+            &on.dir,
+            &self.home.join("target"),
+            &on.packages,
+            programs,
+            self.cli.jobs,
+        )
+    }
+
+    fn runner(&self, binaries: Vec<TestBinary>) -> Runner {
+        Runner {
+            binaries,
+            threads: self.cli.test_threads.max(1),
+            scratch: self.home.join("scratch"),
+            first_timeout: Duration::from_secs(self.cli.timeout),
+            least_timeout: Duration::from_secs(self.cli.least_timeout),
+        }
     }
 }
 
