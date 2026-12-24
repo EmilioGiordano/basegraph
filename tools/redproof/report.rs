@@ -25,8 +25,10 @@ pub enum TestVerdict {
     /// It uses something the change added.
     NeedsChange,
     NeverRed,
-    /// It passes with the switches off, and the other changes could not be taken out.
-    Unclear,
+    /// Why the old code cannot tell.
+    Unclear(&'static str),
+    /// It does not pass every time with the change in place.
+    Flaky,
     NotRun,
 }
 
@@ -34,6 +36,8 @@ pub enum TestVerdict {
 pub struct Report {
     pub base: String,
     pub tests_run: usize,
+    /// Only the new tests ran.
+    pub quick: bool,
     pub sites: Vec<(Site, Verdict)>,
     pub fixed: Vec<Fixed>,
     pub new_tests: Vec<(String, TestVerdict)>,
@@ -97,16 +101,15 @@ impl Report {
                 TestVerdict::NeverRed => {
                     line("NEVER RED", test, "new test, passes on the old code")
                 }
-                TestVerdict::Unclear => line(
-                    "UNCLEAR",
+                TestVerdict::Unclear(why) => line("UNCLEAR", test, &format!("new test, {why}")),
+                TestVerdict::Flaky => line(
+                    "FLAKY",
                     test,
-                    "new test, passes with the UNCHECKED changes in place",
+                    "new test, fails on some runs with the change in place",
                 ),
-                TestVerdict::NotRun => line(
-                    "NOT RUN",
-                    test,
-                    "new test, ignored or outside the tested packages",
-                ),
+                TestVerdict::NotRun => {
+                    line("NOT RUN", test, "new test, ignored or in no tested package")
+                }
             }
         }
         for test in &self.broken {
@@ -114,6 +117,11 @@ impl Report {
         }
         if let Some(why) = &self.old_code_error {
             line("NO BUILD", "old code with the new tests", why);
+        }
+        if self.quick {
+            out.push_str(
+                "--quick: only the new tests ran, others may run or prove these functions.\n",
+            );
         }
         self.legend(&mut out);
         out

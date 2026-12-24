@@ -19,6 +19,8 @@ pub struct Package {
 pub struct TestBinary {
     pub path: PathBuf,
     pub target: String,
+    /// The file at the root of its modules.
+    pub source: PathBuf,
     pub package_dir: PathBuf,
 }
 
@@ -109,6 +111,7 @@ fn test_binary(message: &Value) -> Option<TestBinary> {
     Some(TestBinary {
         path: PathBuf::from(message["executable"].as_str()?),
         target: message["target"]["name"].as_str()?.to_string(),
+        source: PathBuf::from(message["target"]["src_path"].as_str()?),
         package_dir: manifest.parent()?.to_path_buf(),
     })
 }
@@ -156,7 +159,7 @@ mod tests {
     fn only_test_executables_are_kept() {
         let artifact = |test: bool| {
             json!({"reason": "compiler-artifact", "profile": {"test": test},
-                "executable": "/t/a", "target": {"name": "a"}, "manifest_path": "/w/a/Cargo.toml"})
+                "executable": "/t/a", "target": {"name": "a", "src_path": "/w/a/src/lib.rs"}, "manifest_path": "/w/a/Cargo.toml"})
         };
         assert!(test_binary(&artifact(false)).is_none());
         assert_eq!(

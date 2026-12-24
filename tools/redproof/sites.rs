@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::functions::{FileIndex, Function};
+use crate::functions::{FileIndex, Function, Import, Other};
 use crate::revive::{rebound, Revivals};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +44,9 @@ pub struct Changes {
     pub sites: Vec<Site>,
     pub fixed: Vec<Fixed>,
     pub new_tests: Vec<NewTest>,
+    /// Something changed besides bodies behind a switch, so all switches off is not the old
+    /// code.
+    pub beyond_switches: bool,
 }
 
 impl Changes {
@@ -51,7 +54,7 @@ impl Changes {
     pub fn add_file(&mut self, file: &str, old: Option<(&FileIndex, &str)>, new: &FileIndex) {
         let empty = FileIndex::default();
         let (old_index, old_text) = old.unwrap_or((&empty, ""));
-        self.add_tests(file, old_index, new);
+        self.add_new_tests(file, old_index, new);
         let revivals = Revivals::new(old_index, old_text, new);
         let before = by_key(&old_index.functions);
         let after = by_key(&new.functions);
@@ -109,14 +112,29 @@ impl Changes {
 
     /// Tests of a file that holds nothing else, such as `tests/*.rs`.
     pub fn add_tests(&mut self, file: &str, old: &FileIndex, new: &FileIndex) {
+        self.add_new_tests(file, old, new);
+        self.add_test_macros(file, &old.items, &new.items);
+    }
+
+    fn add_new_tests(&mut self, file: &str, old: &FileIndex, new: &FileIndex) {
         let changed = new.tests.iter().filter(|t| !old.tests.contains(t));
         self.new_tests.extend(changed.map(|t| NewTest {
             file: file.to_string(),
             path: t.path.clone(),
         }));
+        self.add_test_macros(file, &old.test_macros, &new.test_macros);
+    }
+
+    fn add_test_macros(&mut self, file: &str, old: &[Other], new: &[Other]) {
+        for call in new.iter().filter(|i| i.is_macro_call()) {
+            if old.iter().all(|i| i.tokens != call.tokens) {
+                self.fix(file, &call.label, "may make tests that have no name here");
+            }
+        }
     }
 
     fn push(&mut self, file: &str, function: &Function, old: Old, with: Vec<String>) {
+        self.beyond_switches |= old == Old::Missing || !with.is_empty();
         self.sites.push(Site {
             id: self.sites.len() + 1,
             file: file.to_string(),
@@ -127,25 +145,55 @@ impl Changes {
     }
 
     fn add_items(&mut self, file: &str, old: &FileIndex, new: &FileIndex) {
+        let mut left: Vec<&Other> = new.items.iter().collect();
         for item in &old.items {
-            if new.items.iter().any(|i| i.tokens == item.tokens) {
+            if let Some(at) = left.iter().position(|i| i.tokens == item.tokens) {
+                left.remove(at);
                 continue;
             }
-            // A new item changes nothing by itself: the code that uses it does.
             let kept = new.items.iter().any(|i| i.label == item.label);
             let reason = if kept { "item changed" } else { "item removed" };
             self.fix(file, &item.label, reason);
         }
-        for import in &old.imports {
+        // The code that uses a new item is what gets a line.
+        self.beyond_switches |= !left.is_empty();
+        self.add_imports(file, old, new);
+    }
+
+    fn add_imports(&mut self, file: &str, old: &FileIndex, new: &FileIndex) {
+        for import in old.imports.iter().filter(|i| !new.imports.contains(i)) {
+            let Import { name, path } = import;
             if rebound(import, new) {
-                self.fix(file, &format!("use {}", import.name), "import changed");
-            } else if import.name == "*" && !new.imports.contains(import) {
-                self.fix(file, &format!("use {}", import.path), "import removed");
+                self.fix(file, &format!("use {name}"), "import changed");
+            } else if name == "*" {
+                self.fix(file, &format!("use {path}"), "import removed");
+            } else if !old.named.contains(name) {
+                // Code that named it had to change and has its own line.
+                self.fix(
+                    file,
+                    &format!("use {path}"),
+                    "import removed, maybe a trait",
+                );
+            }
+        }
+        for import in new.imports.iter().filter(|i| !old.imports.contains(i)) {
+            self.beyond_switches = true;
+            let name = &import.name;
+            let known = old.imports.iter().any(|i| i.name == *name)
+                || old.functions.iter().any(|f| f.label == *name)
+                || old
+                    .items
+                    .iter()
+                    .any(|i| i.label.split(' ').nth(1) == Some(name));
+            if !known && old.named.contains(name) {
+                // It came from a glob or the prelude until now.
+                self.fix(file, &format!("use {name}"), "import changed");
             }
         }
     }
 
     pub fn fix(&mut self, file: &str, label: &str, reason: &str) {
+        self.beyond_switches = true;
         let fixed = Fixed {
             file: file.to_string(),
             label: label.to_string(),
@@ -156,15 +204,21 @@ impl Changes {
         }
     }
 
-    /// Drops the changes that some site takes back with it. Only true once the sites that do
-    /// not compile are gone.
+    /// Notes which changes some sites take back with them. Other code can use the same item,
+    /// so they stay in the report. Only true once the sites that do not compile are gone.
     pub fn settle(&mut self) {
-        let sites = &self.sites;
-        self.fixed.retain(|f| {
-            !sites
+        for fixed in &mut self.fixed {
+            let takes = |s: &&Site| s.file == fixed.file && s.with.contains(&fixed.label);
+            let by: Vec<&str> = self
+                .sites
                 .iter()
-                .any(|s| s.file == f.file && s.with.contains(&f.label))
-        });
+                .filter(takes)
+                .map(|s| s.function.label.as_str())
+                .collect();
+            if !by.is_empty() {
+                fixed.reason = format!("{}, goes back only in {}", fixed.reason, by.join(", "));
+            }
+        }
     }
 }
 
@@ -208,7 +262,7 @@ mod tests {
         found.settle();
         assert_eq!(found.sites[0].with, ["use MAX"]);
         assert_eq!(found.fixed[0].reason, "attributes changed");
-        assert_eq!(found.fixed.len(), 1);
+        assert_eq!(found.fixed[1].reason, "import changed, goes back only in f");
     }
 
     #[test]
@@ -244,7 +298,10 @@ mod tests {
         );
         assert_eq!(found.sites[0].with, ["a"]);
         found.settle();
-        assert!(found.fixed.is_empty());
+        assert_eq!(
+            found.fixed[0].reason,
+            "signature changed, goes back only in b"
+        );
     }
 
     #[test]
@@ -256,7 +313,53 @@ mod tests {
         assert_eq!(found.sites.len(), 1);
         assert_eq!(found.sites[0].with, ["const MAX"]);
         found.settle();
-        assert!(found.fixed.is_empty());
+        assert_eq!(found.fixed[0].reason, "item changed, goes back only in a");
+    }
+
+    #[test]
+    fn only_a_diff_of_bodies_is_undone_by_the_switches() {
+        assert!(!changes("fn a() { 1; }", "fn a() { 2; }").beyond_switches);
+        assert!(changes("fn a() {}", "fn a() {} fn b() {}").beyond_switches);
+        assert!(changes("fn a() {}", "fn a() {} impl Copy for X {}").beyond_switches);
+        assert!(changes("fn a() {}", "use x::T; fn a() {}").beyond_switches);
+    }
+
+    #[test]
+    fn quiet_changes_get_a_line() {
+        let line = |old: &str, new: &str| {
+            let found = changes(old, new);
+            assert_eq!(found.fixed.len(), 1, "{old} -> {new}: {:?}", found.fixed);
+            found.fixed[0].label.clone()
+        };
+        let f = "fn f() { x.go(LIMIT) }";
+        assert_eq!(
+            line(&format!("use a::ExtA; {f}"), &format!("use b::ExtB; {f}")),
+            "use a::ExtA"
+        );
+        assert_eq!(
+            line(
+                &format!("use a::*; {f}"),
+                &format!("use a::*; use b::LIMIT; {f}")
+            ),
+            "use LIMIT"
+        );
+        assert_eq!(
+            line(
+                "impl A { const N: u8 = 1; } impl B { const N: u8 = 2; }",
+                "impl A { const N: u8 = 2; } impl B { const N: u8 = 2; }"
+            ),
+            "impl A"
+        );
+        assert_eq!(line("impl Marker for X {}", ""), "impl X");
+        assert_eq!(line("trait T: A {}", "trait T: B {}"), "trait T");
+        assert_eq!(
+            line("#[cfg(a)] mod m {}", "#[cfg(b)] mod m {}"),
+            "mod m attributes"
+        );
+        assert_eq!(
+            line("", "#[cfg(test)] mod t { table!(a); }"),
+            "table! call in t"
+        );
     }
 
     #[test]

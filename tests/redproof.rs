@@ -49,10 +49,15 @@ impl Repo {
     }
 
     fn redproof(&self) -> Output {
+        self.redproof_with(&[])
+    }
+
+    fn redproof_with(&self, extra: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_redproof"))
             .arg(self.root())
             .args(["--base", "HEAD", "--least-timeout", "2", "--home"])
             .arg(self.0.join("home"))
+            .args(extra)
             .output()
             .expect("redproof")
     }
@@ -227,6 +232,20 @@ mod tests {
     assert!(!report.contains("UNCLEAR"), "{report}");
 }
 
+/// Passes and fails in turns, whatever `speed` does.
+const TAKES_TURNS: &str = "
+#[test]
+fn every_other_run_fails() {
+    assert_eq!(demo::speed(2), 4);
+    let flag = concat!(env!(\"CARGO_TARGET_TMPDIR\"), \"/flag\");
+    if std::path::Path::new(flag).exists() {
+        std::fs::remove_file(flag).unwrap();
+        panic!(\"flaky\");
+    }
+    std::fs::write(flag, \"\").unwrap();
+}
+";
+
 #[test]
 fn a_flaky_test_and_a_constant_get_the_right_verdict() {
     let repo = Repo::new("flaky");
@@ -239,29 +258,20 @@ fn a_flaky_test_and_a_constant_get_the_right_verdict() {
         "src/lib.rs",
         "const LIMIT: u32 = 9;\npub fn small(x: u32) -> bool { x < LIMIT }\npub fn speed(x: u32) -> u32 { x * 2 }\n",
     );
-    // Fails whenever two of its runs overlap or follow a failure, never because of `speed`.
     repo.write(
         "tests/it.rs",
-        "#[test] fn five_is_small() { assert!(demo::small(5)); }
-#[test]
-fn every_other_run_fails() {
-    assert_eq!(demo::speed(2), 4);
-    let flag = concat!(env!(\"CARGO_TARGET_TMPDIR\"), \"/flag\");
-    if std::path::Path::new(flag).exists() {
-        std::fs::remove_file(flag).unwrap();
-        panic!(\"flaky\");
-    }
-    std::fs::write(flag, \"\").unwrap();
-}
-",
+        &format!("#[test] fn five_is_small() {{ assert!(demo::small(5)); }}\n{TAKES_TURNS}"),
     );
     let output = repo.redproof();
     let report = text(&output);
     assert!(line(&report, " small ").starts_with("PROVEN"), "{report}");
     assert!(line(&report, " small ").contains("(with const LIMIT)"));
-    assert!(!report.contains("UNCHECKED"), "{report}");
-    // With one flag the runs alternate, which is the worst case for telling them apart.
-    assert!(!line(&report, " speed ").contains("five_is_small"));
+    assert!(
+        line(&report, "UNCHECKED").contains("const LIMIT | item changed, goes back only in small")
+    );
+    // With one flag the runs take turns, which is the worst case for telling them apart.
+    assert!(line(&report, " speed ").starts_with("UN"), "{report}");
+    assert!(line(&report, "FLAKY").contains("every_other_run_fails"));
 }
 
 #[test]
@@ -325,4 +335,205 @@ pub fn open() -> u8 { let _g = Guard; 1 }\npub fn extra() -> u8 { 2 }\n",
         "{report}"
     );
     assert!(report.contains("0 fail on the old code, 1 do not compile on it"));
+}
+
+/// Files at the base, files after the change, and what the lines about them say.
+fn check(
+    tag: &str,
+    old: &[(&str, &str)],
+    new: &[(&str, &str)],
+    expected: &[(&str, &str)],
+) -> String {
+    let repo = Repo::new(tag);
+    for (path, content) in old {
+        repo.write(path, content);
+    }
+    repo.commit();
+    for (path, content) in new {
+        if content.is_empty() {
+            std::fs::remove_file(repo.root().join(path)).expect("remove");
+        } else {
+            repo.write(path, content);
+        }
+    }
+    let report = text(&repo.redproof());
+    for (needle, start) in expected {
+        assert!(
+            line(&report, needle).starts_with(start),
+            "{needle}:\n{report}"
+        );
+    }
+    report
+}
+
+#[test]
+fn a_constant_used_from_another_file_keeps_its_line() {
+    let other = "pub fn g(x: u32) -> bool { x < crate::LIMIT }\n";
+    let lib = |n: u8| {
+        format!("pub const LIMIT: u32 = {n};\npub fn f(x: u32) -> bool {{ x < LIMIT }}\npub mod other;\n")
+    };
+    let report = check(
+        "constant",
+        &[("src/lib.rs", &lib(1)), ("src/other.rs", other)],
+        &[
+            ("src/lib.rs", &lib(9)),
+            (
+                "tests/it.rs",
+                "#[test] fn five() { assert!(demo::other::g(5)); }\n",
+            ),
+        ],
+        &[(" const LIMIT ", "UNCHECKED"), (" f ", "UNREACHED")],
+    );
+    assert!(
+        report.contains("1 new tests, 1 fail on the old code"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_shared_import_does_not_hide_a_test_that_proves_nothing() {
+    let report = check(
+        "imports",
+        &[("src/lib.rs", "pub mod p { pub fn kept() -> u8 { 1 } }\n")],
+        &[
+            (
+                "src/lib.rs",
+                "pub mod p {
+    pub fn kept() -> u8 { 1 }
+    pub fn fresh() -> u8 { 2 }
+    #[cfg(test)]
+    mod tests {
+        use super::{fresh, kept};
+        #[test]
+        fn inner_old() { assert_eq!(kept(), 1); }
+        #[test]
+        fn inner_new() { assert_eq!(fresh(), 2); }
+    }
+}
+pub mod added;
+",
+            ),
+            (
+                "src/added.rs",
+                "#[cfg(test)] mod tests { #[test] fn homeless() { assert_eq!(crate::p::kept(), 1); } }\n",
+            ),
+            (
+                "tests/it.rs",
+                "use demo::p::{fresh, kept};
+#[test]
+fn outer_old() { assert_eq!(kept(), 1); }
+#[test]
+fn outer_new() { assert_eq!(fresh(), 2); }
+",
+            ),
+        ],
+        &[
+            ("inner_old", "NEVER RED"),
+            ("outer_old", "NEVER RED"),
+            ("homeless", "UNCLEAR"),
+        ],
+    );
+    assert!(
+        report.contains("0 fail on the old code, 2 do not compile on it"),
+        "{report}"
+    );
+}
+
+#[test]
+fn data_files_go_back_too() {
+    let lib = "pub fn rules() -> &'static str { include_str!(\"../data/rules.json\") }\n";
+    let report = check(
+        "data",
+        &[
+            ("src/lib.rs", lib),
+            ("data/rules.json", "[]\n"),
+            ("data/unused.json", "[]\n"),
+        ],
+        &[
+            ("src/lib.rs", &format!("{lib}pub fn b() {{}}\n")),
+            ("data/rules.json", "[1]\n"),
+            ("data/unused.json", ""),
+            (
+                "tests/it.rs",
+                "#[test] fn one() { assert_eq!(demo::rules().trim(), \"[1]\"); }\n",
+            ),
+        ],
+        &[("rules.json", "UNCHECKED"), ("unused.json", "UNCHECKED")],
+    );
+    assert!(
+        report.contains("1 new tests, 1 fail on the old code"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_test_is_looked_up_in_its_own_target() {
+    let tests = |attribute: &str| {
+        format!("#[cfg(test)] mod tests {{ #[test] {attribute} fn t() {{ assert_eq!(super::a(), 2); }} }}\n")
+    };
+    let lib = "pub fn a() -> u8 { 2 }\n";
+    let main = format!("fn a() -> u8 {{ 2 }}\nfn main() {{ a(); }}\n{}", tests(""));
+    let report = check(
+        "targets",
+        &[
+            ("src/lib.rs", "pub fn a() -> u8 { 1 }\n"),
+            ("src/main.rs", &main),
+        ],
+        &[("src/lib.rs", &format!("{lib}{}", tests("#[ignore]")))],
+        &[("tests::t", "NOT RUN"), (" a ", "UNREACHED")],
+    );
+    assert!(!report.contains("PROVEN"), "{report}");
+}
+
+#[test]
+fn a_folder_that_is_not_its_own_is_never_emptied() {
+    let repo = Repo::new("foreign");
+    repo.write("src/lib.rs", "pub fn a() {}\n");
+    repo.commit();
+    let precious = repo.0.join("home/tree/precious.txt");
+    std::fs::create_dir_all(precious.parent().expect("parent")).expect("folder");
+    std::fs::write(&precious, "x").expect("write");
+    let output = repo.redproof();
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert!(precious.exists());
+}
+
+#[test]
+fn a_test_that_fails_in_turns_proves_nothing() {
+    check(
+        "turns",
+        &[
+            ("src/lib.rs", "pub fn speed(x: u32) -> u32 { x + x }\n"),
+            ("tests/it.rs", TAKES_TURNS),
+        ],
+        &[("src/lib.rs", "pub fn speed(x: u32) -> u32 { x * 2 }\n")],
+        &[(" speed ", "UNPROVEN")],
+    );
+}
+
+#[test]
+fn quick_runs_only_the_new_tests() {
+    let repo = Repo::new("quick");
+    repo.write(
+        "src/lib.rs",
+        "pub fn a() -> u8 { 1 }\npub fn b() -> u8 { 1 }\n",
+    );
+    repo.write(
+        "tests/old.rs",
+        "#[test] fn b_is_small() { assert!(demo::b() < 9); }\n",
+    );
+    repo.commit();
+    repo.write(
+        "src/lib.rs",
+        "pub fn a() -> u8 { 2 }\npub fn b() -> u8 { 2 }\n",
+    );
+    repo.write(
+        "tests/new.rs",
+        "#[test] fn two() { assert_eq!(demo::a(), 2); }\n",
+    );
+    let report = text(&repo.redproof_with(&["--quick"]));
+    assert!(report.contains(" 1 tests run;"), "{report}");
+    assert!(line(&report, " a ").starts_with("PROVEN"));
+    assert!(line(&report, " b ").starts_with("UNREACHED"));
+    assert!(line(&text(&repo.redproof()), " b ").starts_with("UNPROVEN"));
 }

@@ -28,39 +28,19 @@ pub fn is_build_script(root: &Path, file: &str) -> bool {
     package_dir(root, file).is_some_and(|p| p.join("build.rs") == Path::new(file))
 }
 
-/// The module path that the test harness prints for the top of this file, by the usual
-/// layout; a `#[path]` attribute can make it wrong.
-pub fn module_path(root: &Path, file: &str) -> String {
-    let inside = package_dir(root, file)
-        .and_then(|p| Path::new(file).strip_prefix(p).ok())
-        .unwrap_or(Path::new(file));
-    let mut parts: Vec<&str> = inside.iter().filter_map(|p| p.to_str()).collect();
-    let stem = parts
-        .pop()
-        .and_then(|f| f.strip_suffix(".rs"))
-        .unwrap_or("");
-    match parts.first() {
-        Some(&"src") if parts.get(1) == Some(&"bin") => return String::new(),
-        Some(&"src") => {
-            parts.remove(0);
-            if !(matches!(stem, "lib" | "main") && parts.is_empty()) {
-                parts.push(stem);
-            }
-        }
-        // tests/it.rs and tests/it/main.rs are crates of their own.
-        Some(_) if parts.len() == 1 => return String::new(),
-        Some(_) => {
-            parts.drain(..2);
-            if stem != "main" {
-                parts.push(stem);
-            }
-        }
-        None => return String::new(),
+/// How the harness names what is at the top of `file` in the target that starts at `root`,
+/// by the usual layout: `None` when it cannot be part of it.
+pub fn module_path(root: &Path, file: &Path) -> Option<String> {
+    let (root, file) = (root.canonicalize().ok()?, file.canonicalize().ok()?);
+    if root == file {
+        return Some(String::new());
     }
+    let inside = file.strip_prefix(root.parent()?).ok()?.with_extension("");
+    let mut parts: Vec<&str> = inside.iter().filter_map(|p| p.to_str()).collect();
     if parts.last() == Some(&"mod") {
         parts.pop();
     }
-    parts.iter().map(|p| format!("{p}::")).collect()
+    Some(parts.iter().map(|p| format!("{p}::")).collect())
 }
 
 /// Follows `#[cfg(test)] mod name;` up the module tree.
@@ -130,22 +110,13 @@ mod tests {
     }
 
     #[test]
-    fn module_paths_follow_the_usual_layout() {
-        // This repository is a package, so its own root serves.
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let paths = [
-            ("src/lib.rs", ""),
-            ("src/a.rs", "a::"),
-            ("src/a/mod.rs", "a::"),
-            ("src/a/lib.rs", "a::lib::"),
-            ("src/bin/tool.rs", ""),
-            ("tests/it.rs", ""),
-            ("tests/it/main.rs", ""),
-            ("tests/it/part.rs", "part::"),
-        ];
-        for (file, expected) in paths {
-            assert_eq!(module_path(root, file), expected, "{file}");
-        }
+    fn module_paths_start_at_the_root_of_the_target() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools");
+        let path = |root: &str, file: &str| module_path(&here.join(root), &here.join(file));
+        let main = "redproof/main.rs";
+        assert_eq!(path(main, main).as_deref(), Some(""));
+        assert_eq!(path(main, "redproof/judge.rs").as_deref(), Some("judge::"));
+        assert_eq!(path(main, "common/git.rs"), None);
     }
 
     #[test]

@@ -22,11 +22,12 @@ One line for each thing to know, `TAG subject | note`:
   only slower old code: read it.
 - `NEVER RED`: a new or changed test that passes on the old code. Right for a guard of
   behaviour that stays. Otherwise it proves nothing.
-- `UNCHECKED`: this change could not be taken out alone. The new tests are then also run on
-  the whole old code, so `NEVER RED` still holds.
-- `UNCLEAR`: the old code does not build next to the new tests, so the answer for this new
-  test only covers the changes that are not `UNCHECKED`. `NO BUILD` says why.
-- `NOT RUN`: a new test that is ignored or outside the tested packages.
+- `UNCHECKED`: no switch takes this change out everywhere. No verdict on it, but the new tests
+  were run on the whole old code.
+- `UNCLEAR`: the old code cannot judge this new test, for the reason given. `NO BUILD` says why
+  the old code does not build next to the new tests.
+- `FLAKY`: a new test that fails on some runs with the change in place.
+- `NOT RUN`: a new test that is ignored or in no tested package.
 - `BROKEN`: a test that is new or runs a changed function fails with the change in place.
 
 `(with x, y)` after a function: those changes went back together with it.
@@ -38,6 +39,8 @@ when there is no report, with the reason on stderr.
 
 - `-p <package>`: the tests to run. By default, those of the packages the diff touches. Tests
   of dependents count only when named.
+- `--quick`: only the new and changed tests. For a fix with its tests, in a package whose
+  other tests are slow.
 - `--cargo-dir <folder>`: the Cargo workspace, when it is not at the root of the repository.
 - `-j`, `--test-threads`: cores for the build and tests at the same time.
 - `--home <folder>`: where it builds. By default one folder in the user cache for all the
@@ -53,8 +56,10 @@ when there is no report, with the reason on stderr.
    dropped and reported.
 3. Builds the tests once, runs each in its own process and notes which changes it runs.
 4. For each change, runs only the tests that reach it, with that switch off: the new tests
-   first, and the rest only if some change is still not proven. A failure counts after the test passes with the change and fails without it twice more, alone.
-5. If something was `UNCHECKED`, or a new test calls new code and still passes, builds the old code with the new tests, as a revert by hand.
+   first, and the rest only if some change is still not proven. A failure counts after five
+   more runs of the test alone: two with the change, two without it, one with it.
+5. Unless the diff only changes bodies of functions, also builds the whole old code with the
+   new tests, as a revert by hand would leave it. That run decides about the new tests.
 
 ## Limits
 
@@ -62,4 +67,7 @@ when there is no report, with the reason on stderr.
   code, so the failure need not be the bug of the issue.
 - Doctests are not run. Property tests run with one fixed seed.
 - Changes inside macro calls, in build scripts and in files that are not Rust are `UNCHECKED`.
+- No line for changed test helpers and fixtures, `.md` files, files with a leading dot and
+  saved seeds of property tests.
+- Modules with a `#[path]` attribute: their new tests are `NOT RUN`.
 - Code that no test build compiles, such as another platform's, is `UNREACHED`.

@@ -28,7 +28,7 @@ use clap::Parser;
 use build::{Build, CompileError, TestBinary};
 use instrument::Placed;
 use runner::Runner;
-use sites::{Changes, Site};
+use sites::{Changes, Old, Site};
 use snapshot::{ChangedFile, Snapshot};
 
 #[derive(Parser)]
@@ -64,6 +64,9 @@ struct Cli {
     /// Seconds one test gets at least without the change, before it counts as hanging.
     #[arg(long, default_value_t = 20)]
     least_timeout: u64,
+    /// Run only the new and changed tests.
+    #[arg(long)]
+    quick: bool,
     /// Print where the time went to stderr.
     #[arg(long)]
     timings: bool,
@@ -88,8 +91,16 @@ fn run(cli: &Cli) -> Result<report::Report> {
         Some(home) => std::path::absolute(home).context("resolving the home folder")?,
         None => default_home(&repo)?,
     };
+    let marker = home.join("redproof-home");
+    if home.join("tree").exists() && !marker.exists() {
+        bail!(
+            "{} has a tree folder that is not redproof's, and it would be emptied",
+            home.display()
+        );
+    }
     let scratch = home.join("scratch");
     std::fs::create_dir_all(&scratch).context("creating the scratch folder")?;
+    std::fs::write(&marker, "").context("marking the folder")?;
     // Held until the end: a second run in the same folder would swap files under this build.
     let lock = std::fs::File::create(home.join("lock")).context("creating the lock file")?;
     lock.lock().context("waiting for another redproof")?;
@@ -131,11 +142,13 @@ fn run(cli: &Cli) -> Result<report::Report> {
         &runner,
         &snapshot.dir,
         changes,
-        base,
+        judge::Scope {
+            base,
+            quick: cli.quick,
+        },
         &mut clock,
         |new_tests| {
-            let rust: Vec<ChangedFile> = files.into_iter().filter(is_rust).collect();
-            let old = old_code::build(&snapshot, &rust, new_tests, build);
+            let old = old_code::build(&snapshot, &files, new_tests, build);
             snapshot.restore()?;
             old
         },
@@ -144,70 +157,63 @@ fn run(cli: &Cli) -> Result<report::Report> {
     report
 }
 
-fn is_rust(file: &ChangedFile) -> bool {
-    let name = file.path.as_ref().or(file.old_path.as_ref());
-    name.is_some_and(|n| n.ends_with(".rs"))
+pub fn is_rust(file: &ChangedFile) -> bool {
+    file.name().ends_with(".rs")
 }
 
 fn read_changes(snapshot: &Snapshot, files: &[ChangedFile]) -> Result<Changes> {
     let mut changes = Changes::default();
-    let mut others = Vec::new();
-    for file in files {
-        let old_text = match &file.old_path {
-            Some(path) if is_rust(file) => Some(old_source(snapshot, path)?),
-            _ => None,
-        };
-        let old = old_text
-            .as_deref()
-            .and_then(|text| Some((functions::index(text).ok()?, text)));
-        let Some(path) = &file.path else {
-            let old_path = file.old_path.as_deref().unwrap_or_default();
-            if is_rust(file) && !test_files::is_test_file(&snapshot.dir, old_path) {
-                changes.fix(old_path, "whole file", "file removed");
-            }
-            continue;
-        };
-        let for_tests = test_files::is_test_file(&snapshot.dir, path);
-        if !is_rust(file) {
-            if !for_tests && matters_to_tests(path) {
-                others.push(path.as_str());
-            }
-            continue;
-        }
-        if test_files::is_build_script(&snapshot.dir, path) {
-            changes.fix(path, "build script", "runs at build time");
-            continue;
-        }
-        let new = match functions::index(&read_source(&snapshot.dir.join(path))?) {
-            Ok(index) => index,
-            Err(error) => {
-                changes.fix(path, "whole file", &error.to_string());
-                continue;
-            }
-        };
-        if for_tests {
-            let empty = functions::FileIndex::default();
-            changes.add_tests(path, old.as_ref().map_or(&empty, |(i, _)| i), &new);
-        } else {
-            changes.add_file(path, old.as_ref().map(|(i, t)| (i, *t)), &new);
-        }
+    let (rust, others): (Vec<_>, Vec<_>) = files.iter().partition(|f| is_rust(f));
+    for file in rust {
+        add_rust(&mut changes, snapshot, file)?;
     }
-    for path in others {
-        changes.fix(path, "whole file", "not Rust, stays in every build");
+    for file in others {
+        let name = file.name();
+        if matters_to_tests(name) && !test_files::is_test_file(&snapshot.dir, name) {
+            let removed = if file.path.is_none() { "removed, " } else { "" };
+            changes.fix(name, "whole file", &format!("{removed}not Rust"));
+        }
     }
     Ok(changes)
 }
 
-/// Text for people and settings of tools cannot turn a test red.
+fn add_rust(changes: &mut Changes, snapshot: &Snapshot, file: &ChangedFile) -> Result<()> {
+    let name = file.name();
+    let for_tests = test_files::is_test_file(&snapshot.dir, name);
+    let Some(path) = &file.path else {
+        if !for_tests {
+            changes.fix(name, "whole file", "file removed");
+        }
+        return Ok(());
+    };
+    if test_files::is_build_script(&snapshot.dir, path) {
+        changes.fix(path, "build script", "runs at build time");
+        return Ok(());
+    }
+    let old_text = match &file.old_path {
+        Some(old) => old_source(snapshot, old)?,
+        None => String::new(),
+    };
+    let new_text = read_source(&snapshot.dir.join(path))?;
+    let (old, new) = match (functions::index(&old_text), functions::index(&new_text)) {
+        (Ok(old), Ok(new)) => (old, new),
+        (Err(error), _) | (_, Err(error)) => {
+            changes.fix(path, "whole file", &error.to_string());
+            return Ok(());
+        }
+    };
+    if for_tests {
+        changes.add_tests(path, &old, &new);
+    } else {
+        changes.add_file(path, Some((&old, &old_text)), &new);
+    }
+    Ok(())
+}
+
+/// Text for people, settings of tools and saved seeds cannot turn a test red.
 fn matters_to_tests(path: &str) -> bool {
-    let hidden =
-        path.starts_with('.') || path.contains("/.") || path.contains("proptest-regressions/");
-    let extension = Path::new(path).extension().and_then(|e| e.to_str());
-    !hidden
-        && !matches!(
-            extension,
-            Some("md" | "lock" | "yml" | "yaml" | "sh" | "ps1")
-        )
+    let hidden = path.starts_with('.') || path.contains("/.");
+    !hidden && !path.ends_with(".md") && !path.contains("proptest-regressions")
 }
 
 /// Builds until it compiles, leaving out the changes whose old body no longer fits.
@@ -232,10 +238,11 @@ fn build_instrumented(
         }
         let mut guilty = guilty_sites(&errors, &placed);
         if guilty.is_empty() {
-            // An old body can break code elsewhere, as an async one that is no longer Send
-            // does. Without any switch the build tells whether the change itself is at fault.
             let why = errors.first().map(|e| e.text.clone()).unwrap_or_default();
-            guilty = changes.sites.iter().map(|s| (s.id, why.clone())).collect();
+            guilty = suspects(&changes.sites)
+                .into_iter()
+                .map(|id| (id, format!("it breaks code around it: {why}")))
+                .collect();
         }
         for site in std::mem::take(&mut changes.sites) {
             match guilty.get(&site.id) {
@@ -248,6 +255,26 @@ fn build_instrumented(
             }
         }
     }
+}
+
+/// The sites that can break code outside of them. Only an `async` or `impl` signature lets a
+/// body show, as when a future is no longer `Send`. Without them it is any old body, and
+/// with no site left the build tells whether the change itself is at fault.
+fn suspects(sites: &[Site]) -> Vec<usize> {
+    let shows = |s: &&Site| {
+        let mut words = s.function.signature.split_whitespace();
+        words.any(|w| matches!(w, "async" | "impl"))
+    };
+    let ids = |found: Vec<&Site>| found.iter().map(|s| s.id).collect::<Vec<_>>();
+    let old = || sites.iter().filter(|s| s.old != Old::Missing);
+    let mut found = ids(old().filter(shows).collect());
+    if found.is_empty() {
+        found = ids(old().collect());
+    }
+    if found.is_empty() {
+        found = ids(sites.iter().collect());
+    }
+    found
 }
 
 type PlacedFiles = BTreeMap<PathBuf, Vec<Placed>>;
@@ -299,7 +326,7 @@ fn touched_packages(dir: &Path, cargo_dir: &Path, files: &[ChangedFile]) -> Resu
         .iter()
         .filter(|f| is_rust(f))
         .filter_map(|file| {
-            let path = dir.join(file.path.as_ref().or(file.old_path.as_ref())?);
+            let path = dir.join(file.name());
             packages
                 .iter()
                 .filter(|p| path.starts_with(&p.dir))

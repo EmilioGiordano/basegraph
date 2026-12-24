@@ -10,6 +10,7 @@ type Env = Vec<(&'static str, String)>;
 
 pub struct Snapshot {
     repo: PathBuf,
+    git_dir: PathBuf,
     /// Written over and cleaned on every use: always a folder of redproof's own.
     pub dir: PathBuf,
     pub base: String,
@@ -26,10 +27,19 @@ pub struct ChangedFile {
     pub old_path: Option<String>,
 }
 
+impl ChangedFile {
+    /// Where it is now, or where it was.
+    pub fn name(&self) -> &str {
+        let name = self.path.as_deref().or(self.old_path.as_deref());
+        name.unwrap_or_default()
+    }
+}
+
 impl Snapshot {
     pub fn take(repo: &Path, base: &str, home: &Path) -> Result<Self> {
+        let top = repo;
         let ask =
-            |args: &[&str]| -> Result<String> { Ok(git::run(repo, args, &[])?.trim().to_string()) };
+            |args: &[&str]| -> Result<String> { Ok(git::run(top, args, &[])?.trim().to_string()) };
         let absolute = "--path-format=absolute";
         let repo = PathBuf::from(ask(&["rev-parse", "--show-toplevel"])?);
         if home.starts_with(&repo) || repo.starts_with(home) {
@@ -54,8 +64,10 @@ impl Snapshot {
         env.push(("GIT_INDEX_FILE", text(&index)));
         git::run(&repo, &["add", "-A", "--", "."], &env)?;
         let tree = git::run(&repo, &["write-tree"], &env)?.trim().to_string();
+        let git_dir = PathBuf::from(ask(&["rev-parse", "--absolute-git-dir"])?);
         let snapshot = Self {
             repo,
+            git_dir,
             dir: home.join("tree"),
             base,
             tree,
@@ -69,21 +81,32 @@ impl Snapshot {
     /// Puts every file back as the snapshot has it and removes the rest. Only files that
     /// differ are written, so cargo rebuilds no more than it has to.
     pub fn restore(&self) -> Result<()> {
+        self.in_checkout(&["read-tree", "--reset", "-u", &self.tree])?;
+        self.in_checkout(&["checkout", "-q", "--", "."])?;
+        self.in_checkout(&["clean", "-ffdqx"])
+    }
+
+    /// Puts one file as it was before the change, whatever it holds.
+    pub fn put_back(&self, file: &ChangedFile) -> Result<()> {
+        if let (Some(path), true) = (&file.path, file.path != file.old_path) {
+            std::fs::remove_file(self.dir.join(path)).context("removing an added file")?;
+        }
+        match &file.old_path {
+            Some(old) => self.in_checkout(&["checkout", "-q", &self.base, "--", old]),
+            None => Ok(()),
+        }
+    }
+
+    fn in_checkout(&self, args: &[&str]) -> Result<()> {
         let mut env = self.objects.clone();
-        let git_dir = git::run(&self.repo, &["rev-parse", "--absolute-git-dir"], &[])?;
-        env.push(("GIT_DIR", git_dir.trim().to_string()));
+        env.push(("GIT_DIR", text(&self.git_dir)));
         env.push(("GIT_WORK_TREE", text(&self.dir)));
         env.push(("GIT_INDEX_FILE", text(&self.dir.with_extension("index"))));
         // The user's hooks are not meant for this folder.
         let hooks = format!("core.hooksPath={}", text(&self.dir.with_extension("hooks")));
-        for args in [
-            &["read-tree", "--reset", "-u", &self.tree][..],
-            &["checkout", "-q", "--", "."],
-            &["clean", "-ffdqx"],
-        ] {
-            let args: Vec<&str> = ["-c", &hooks].iter().chain(args).copied().collect();
-            git::run(&self.dir, &args, &env)?;
-        }
+        let mut all = vec!["--literal-pathspecs", "-c", &hooks];
+        all.extend(args);
+        git::run(&self.dir, &all, &env)?;
         Ok(())
     }
 

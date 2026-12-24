@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::TokenStream;
 
-use crate::functions::{FileIndex, Import};
+use crate::functions::{names, FileIndex, Import};
 
 struct Piece {
     /// As the report names it, `None` for imports.
@@ -108,31 +108,9 @@ fn declared(lint: &str, text: &str, range: &Range<usize>) -> String {
 fn idents(text: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     if let Ok(stream) = text.parse::<TokenStream>() {
-        collect(stream, &mut found);
+        names(stream, &mut found);
     }
     found
-}
-
-fn collect(stream: TokenStream, found: &mut BTreeSet<String>) {
-    for tree in stream {
-        match tree {
-            TokenTree::Group(group) => collect(group.stream(), found),
-            TokenTree::Ident(ident) => {
-                found.insert(ident.to_string());
-            }
-            // "{LIMIT}" in a format string names the constant.
-            TokenTree::Literal(literal) => {
-                let text = literal.to_string();
-                for part in text.split('{').skip(1) {
-                    let name = part
-                        .split(|c: char| !c.is_alphanumeric() && c != '_')
-                        .next();
-                    found.extend(name.filter(|n| !n.is_empty()).map(str::to_string));
-                }
-            }
-            TokenTree::Punct(_) => {}
-        }
-    }
 }
 
 #[cfg(test)]
@@ -153,6 +131,14 @@ mod tests {
             revivals.for_body("{ format!(\"{FREE}\") }").labels,
             ["const FREE"]
         );
+    }
+
+    #[test]
+    fn a_name_behind_a_path_or_a_dot_is_another_one() {
+        let old = "const LIMIT: u8 = 1; fn len() {}";
+        let revivals = Revivals::new(&index(old).unwrap(), old, &index("").unwrap());
+        let revived = revivals.for_body("{ v.len() < crate::LIMIT }");
+        assert!(revived.code.is_empty() && revived.labels.is_empty());
     }
 
     #[test]

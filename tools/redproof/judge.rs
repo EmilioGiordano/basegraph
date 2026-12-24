@@ -11,7 +11,7 @@ use crate::old_code::OldCode;
 use crate::report::{Report, TestVerdict, Verdict};
 use crate::runner::{Baseline, Listed, Outcome, Runner, TestCase};
 use crate::sites::{Changes, NewTest, Old, Site};
-use crate::test_files::{module_path, package_dir};
+use crate::test_files::module_path;
 use crate::Clock;
 
 /// Tests named in the report for one change; more would only cost tokens.
@@ -26,11 +26,17 @@ enum Red {
     Hangs,
 }
 
+pub struct Scope {
+    pub base: String,
+    /// Leave out the tests that the change did not touch.
+    pub quick: bool,
+}
+
 pub fn judge(
     runner: &Runner,
     root: &Path,
     changes: Changes,
-    base: String,
+    scope: Scope,
     clock: &mut Clock,
     old_code: impl FnOnce(&[NewTest]) -> Result<OldCode>,
 ) -> Result<Report> {
@@ -47,28 +53,31 @@ pub fn judge(
         baselines: BTreeMap::new(),
     };
     bench.measure(is_new.iter().copied().collect())?;
-    let new_cases: Vec<usize> = is_new
-        .iter()
-        .copied()
-        .filter(|at| bench.green(*at))
-        .collect();
-    let all_red: BTreeMap<usize, Red> = bench
-        .red_without(ALL, &new_cases, usize::MAX)?
-        .into_iter()
-        .collect();
+    let mut flaky = BTreeSet::new();
+    let mut new_cases = Vec::new();
+    for at in is_new.iter().copied().filter(|at| bench.green(*at)) {
+        // Alone and once more: what does not pass every time proves nothing.
+        if bench.run(at, None, bench.limit(at) * 3)? == Outcome::Pass {
+            new_cases.push(at);
+        } else {
+            flaky.insert(at);
+        }
+    }
+    let all_red = if changes.beyond_switches {
+        // Only to try the likely ones first: the old code gives their verdict.
+        bench.suspects(ALL, &new_cases)?
+    } else {
+        bench.red_without(ALL, &new_cases, usize::MAX)?
+    };
+    let all_red: BTreeMap<usize, Red> = all_red.into_iter().collect();
     clock.lap("new tests");
 
-    // A test that calls new code and still passes may not even compile on the old one.
-    let is_missing = |s: &&Site| s.old == Old::Missing;
     let missing: BTreeSet<usize> = changes
         .sites
         .iter()
-        .filter(is_missing)
+        .filter(|s| s.old == Old::Missing)
         .map(|s| s.id)
         .collect();
-    let in_doubt = new_cases
-        .iter()
-        .any(|at| !all_red.contains_key(at) && !bench.baselines[at].reached.is_disjoint(&missing));
 
     // New tests are the likely proof. All the others only run when that is not enough.
     let mut verdicts = Vec::new();
@@ -78,7 +87,7 @@ pub fn judge(
         verdicts.push((site, verdict));
     }
     let settled = |v: &Verdict| matches!(v, Verdict::Proven(_) | Verdict::NewCode(1..));
-    if !verdicts.iter().all(|(_, v)| settled(v)) {
+    if !scope.quick && !verdicts.iter().all(|(_, v)| settled(v)) {
         let others = (0..listed.cases.len()).filter(|at| !is_new.contains(at));
         bench.measure(others.collect())?;
         clock.lap("other tests with the change");
@@ -107,7 +116,8 @@ pub fn judge(
     };
     let failing = bench.baselines.keys().filter(|at| !bench.green(**at));
     let mut report = Report {
-        base,
+        base: scope.base,
+        quick: scope.quick,
         tests_run: bench.baselines.len(),
         broken: failing
             .filter(|at| matters(at))
@@ -117,40 +127,40 @@ pub fn judge(
         ..Report::default()
     };
 
-    // With every change behind a switch, all of them off is the old code already.
-    let switched_is_enough = changes.fixed.is_empty() && !in_doubt;
-    let second = if switched_is_enough || new_cases.is_empty() {
-        None
+    // When the diff is only bodies behind switches, all of them off is the old code already.
+    let old = if changes.beyond_switches && !new_cases.is_empty() {
+        let old = OldRunner::new(old_code(&changes.new_tests)?, runner)?;
+        clock.lap("old code");
+        Some(old)
     } else {
-        Some(old_code(&changes.new_tests)?)
+        None
     };
-    let old = second.map(|o| OldRunner::new(o, runner)).transpose()?;
     for (test, cases) in found {
         if cases.is_empty() {
-            report
-                .new_tests
-                .push((test.path.clone(), TestVerdict::NotRun));
+            let path = test.path.clone();
+            report.new_tests.push((path, TestVerdict::NotRun));
         }
-        for at in cases.iter().filter(|at| bench.green(**at)) {
-            let switched = all_red.get(at).copied().unwrap_or(Red::No);
-            let verdict = match &old {
-                None => plain(switched),
-                Some(old) => old.verdict(&test, &bench, *at, switched)?,
+        for at in cases {
+            let verdict = if flaky.contains(&at) {
+                TestVerdict::Flaky
+            } else if !bench.green(at) {
+                // Already in the report as broken.
+                continue;
+            } else {
+                match &old {
+                    None => plain(all_red.get(&at).copied().unwrap_or(Red::No)),
+                    Some(old) => {
+                        let runs_new_code = !bench.baselines[&at].reached.is_disjoint(&missing);
+                        old.verdict(&test, &bench, at, runs_new_code)?
+                    }
+                }
             };
-            report
-                .new_tests
-                .push((listed.cases[*at].name.clone(), verdict));
+            let name = listed.cases[at].name.clone();
+            report.new_tests.push((name, verdict));
         }
     }
-    if let Some(OldRunner {
-        built: OldCode::Impossible(why),
-        ..
-    }) = &old
-    {
-        report.old_code_error = Some(why.clone());
-    }
-    if old.is_some() {
-        clock.lap("old code");
+    if let Some(OldCode::Impossible(why)) = old.map(|o| o.built) {
+        report.old_code_error = Some(why);
     }
     report.fixed = changes.fixed;
     Ok(report)
@@ -164,42 +174,23 @@ fn plain(red: Red) -> TestVerdict {
     }
 }
 
-/// The harness names of a new test: several when it is parametrized.
+/// The harness names of a new test: several when it is parametrized, or when more than one
+/// target has its file.
 fn cases_of(root: &Path, test: &NewTest, runner: &Runner, listed: &Listed) -> Vec<usize> {
-    let expected = format!("{}{}", module_path(root, &test.file), test.path);
-    let package = package_dir(root, &test.file).map(|p| root.join(p));
-    let in_package = |case: &TestCase| {
-        let dir = &runner.binaries[case.binary].package_dir;
-        package.as_ref().is_some_and(|p| crate::same_file(p, dir))
+    let file = root.join(&test.file);
+    let expected: Vec<Option<String>> = runner
+        .binaries
+        .iter()
+        .map(|b| Some(module_path(&b.source, &file)? + &test.path))
+        .collect();
+    let is_it = |case: &TestCase| {
+        let rest = expected[case.binary]
+            .as_ref()
+            .and_then(|e| case.name.strip_prefix(e.as_str()));
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
     };
-    let is_it = |name: &str| {
-        name.strip_prefix(expected.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
-    };
-    // tests/a.rs and tests/b.rs may both hold a test of this name.
-    let stem = Path::new(&test.file).file_stem().and_then(|s| s.to_str());
-    let own_binary = |case: &TestCase| {
-        let target = Some(runner.binaries[case.binary].target.as_str());
-        !test.file.contains("tests/") || !module_path(root, &test.file).is_empty() || target == stem
-    };
-    let matching = |wanted: &dyn Fn(&TestCase) -> bool| -> Vec<usize> {
-        let cases = listed.cases.iter().enumerate();
-        cases.filter(|(_, c)| wanted(c)).map(|(at, _)| at).collect()
-    };
-    let exact = matching(&|c| in_package(c) && own_binary(c) && is_it(&c.name));
-    let skipped = |c: &TestCase| in_package(c) && own_binary(c) && is_it(&c.name);
-    if !exact.is_empty() || listed.ignored.iter().any(skipped) {
-        return exact;
-    }
-    // A `#[path]` module or a target with its own path: the end of the name has to do, as
-    // long as only one test ends that way.
-    let ending = format!("::{}", test.path);
-    let loose = matching(&|c| in_package(c) && (c.name == test.path || c.name.ends_with(&ending)));
-    if loose.len() == 1 {
-        loose
-    } else {
-        Vec::new()
-    }
+    let cases = listed.cases.iter().enumerate();
+    cases.filter(|(_, c)| is_it(c)).map(|(at, _)| at).collect()
 }
 
 struct Bench<'a> {
@@ -253,21 +244,27 @@ impl Bench<'_> {
         })
     }
 
+    /// The tests that do not pass with `arm`, tried once.
+    fn suspects(&self, arm: &str, tests: &[usize]) -> Result<Vec<(usize, Red)>> {
+        let outcomes = self.runner.in_parallel(tests.len(), |i| {
+            self.run(tests[i], Some(arm), self.limit(tests[i]))
+        })?;
+        let red = tests.iter().zip(outcomes).filter_map(|(at, o)| match o {
+            Outcome::Pass => None,
+            Outcome::Fail => Some((*at, Red::Fails)),
+            Outcome::TimedOut => Some((*at, Red::Hangs)),
+        });
+        Ok(red.collect())
+    }
+
     /// The tests that `arm` turns red, stopping once `enough` of them fail.
     fn red_without(&self, arm: &str, tests: &[usize], enough: usize) -> Result<Vec<(usize, Red)>> {
         let mut red = Vec::new();
         for batch in tests.chunks(self.runner.threads) {
-            let suspects = self.runner.in_parallel(batch.len(), |i| {
-                let limit = self.limit(batch[i]);
-                self.run(batch[i], Some(arm), limit)
-            })?;
-            for (at, outcome) in batch.iter().zip(suspects) {
-                if outcome == Outcome::Pass {
-                    continue;
-                }
-                match self.confirm(*at, arm)? {
+            for (at, _) in self.suspects(arm, batch)? {
+                match self.confirm(at, arm)? {
                     Red::No => {}
-                    kind => red.push((*at, kind)),
+                    kind => red.push((at, kind)),
                 }
             }
             if red.iter().filter(|(_, r)| *r == Red::Fails).count() >= enough {
@@ -277,22 +274,27 @@ impl Bench<'_> {
         Ok(red)
     }
 
-    /// With nothing else running, the test has to pass with the change and fail without it,
-    /// twice in turns: a flaky test or one that clashes with another proves nothing.
+    /// With nothing else running: twice with the change, twice without it, and once more
+    /// with it. A test that is flaky, takes turns or trips on what its last run left behind
+    /// does not follow that.
     fn confirm(&self, at: usize, arm: &str) -> Result<Red> {
         let patient = self.limit(at) * 3;
-        let mut kind = Red::No;
-        for _ in 0..2 {
-            if self.run(at, None, patient)? != Outcome::Pass {
-                return Ok(Red::No);
-            }
-            kind = match self.run(at, Some(arm), patient)? {
-                Outcome::Pass => return Ok(Red::No),
-                Outcome::Fail => Red::Fails,
-                Outcome::TimedOut => return Ok(Red::Hangs),
-            };
+        let passes = || Ok::<_, anyhow::Error>(self.run(at, None, patient)? == Outcome::Pass);
+        if !(passes()? && passes()?) {
+            return Ok(Red::No);
         }
-        Ok(kind)
+        let mut kind = Red::Fails;
+        for _ in 0..2 {
+            match self.run(at, Some(arm), patient)? {
+                Outcome::Pass => return Ok(Red::No),
+                Outcome::Fail => {}
+                Outcome::TimedOut => {
+                    kind = Red::Hangs;
+                    break;
+                }
+            }
+        }
+        Ok(if passes()? { kind } else { Red::No })
     }
 
     fn run(&self, at: usize, arm: Option<&str>, limit: Duration) -> Result<Outcome> {
@@ -314,7 +316,7 @@ struct OldRunner {
 impl OldRunner {
     fn new(built: OldCode, like: &Runner) -> Result<Self> {
         let binaries = match &built {
-            OldCode::Built { binaries, .. } => binaries.clone(),
+            OldCode::Built(built) => built.binaries.clone(),
             OldCode::Impossible(_) => Vec::new(),
         };
         let runner = Runner {
@@ -337,34 +339,40 @@ impl OldRunner {
         test: &NewTest,
         bench: &Bench,
         at: usize,
-        switched: Red,
+        runs_new_code: bool,
     ) -> Result<TestVerdict> {
-        // What the switches alone show, when the old code cannot say more.
-        let fallback = || match switched {
-            Red::No => TestVerdict::Unclear,
-            red => plain(red),
+        let OldCode::Built(built) = &self.built else {
+            return Ok(TestVerdict::Unclear("the old code does not build with it"));
         };
-        let uncompilable = match &self.built {
-            OldCode::Impossible(_) => return Ok(fallback()),
-            OldCode::Built { uncompilable, .. } => uncompilable,
-        };
-        if uncompilable.contains(test) {
+        if built.uncompilable.contains(test) {
             return Ok(TestVerdict::NeedsChange);
+        }
+        if built.homeless.contains(test) {
+            return Ok(if runs_new_code {
+                TestVerdict::NeedsChange
+            } else {
+                TestVerdict::Unclear("in a new file or module, and runs no new function")
+            });
         }
         let wanted = &bench.cases[at];
         let home = &bench.runner.binaries[wanted.binary];
         let same = |c: &&TestCase| {
             let binary = &self.runner.binaries[c.binary];
-            c.name == wanted.name
-                && binary.target == home.target
-                && binary.package_dir == home.package_dir
+            c.name == wanted.name && binary.source == home.source
         };
         let Some(case) = self.cases.iter().find(same) else {
-            return Ok(fallback());
+            return Ok(TestVerdict::Unclear(
+                "not found under this name in the old code",
+            ));
         };
-        let limit = bench.limit(at) * 3;
+        // It passed twice with the change, the second time alone as here.
         for _ in 0..2 {
-            match self.runner.run(case, None, None, limit)? {
+            match self.runner.run(case, None, None, bench.limit(at) * 3)? {
+                Outcome::Pass if built.new_manifest => {
+                    return Ok(TestVerdict::Unclear(
+                        "passes on the old code, but with the new Cargo.toml or Cargo.lock",
+                    ))
+                }
                 Outcome::Pass => return Ok(TestVerdict::NeverRed),
                 Outcome::TimedOut => return Ok(TestVerdict::Hangs),
                 Outcome::Fail => {}
