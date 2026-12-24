@@ -14,6 +14,8 @@ pub struct Snapshot {
     /// Written over and cleaned on every use: always a folder of redproof's own.
     pub dir: PathBuf,
     pub base: String,
+    /// The folder asked for, inside the repository.
+    pub inside: PathBuf,
     tree: String,
     /// New objects go to redproof's folder, never into the user's repository.
     objects: Env,
@@ -36,7 +38,7 @@ impl ChangedFile {
 }
 
 impl Snapshot {
-    pub fn take(repo: &Path, base: &str, home: &Path) -> Result<Self> {
+    pub fn take(repo: &Path, base: Option<&str>, home: &Path) -> Result<Self> {
         let top = repo;
         let ask =
             |args: &[&str]| -> Result<String> { Ok(git::run(top, args, &[])?.trim().to_string()) };
@@ -45,7 +47,11 @@ impl Snapshot {
         if home.starts_with(&repo) || repo.starts_with(home) {
             bail!("--home must be a folder apart from the repository");
         }
-        let base = ask(&["merge-base", "HEAD", base])?;
+        let inside = PathBuf::from(ask(&["rev-parse", "--show-prefix"])?);
+        let base = match base {
+            Some(base) => ask(&["merge-base", "HEAD", base])?,
+            None => usual_base(top)?,
+        };
         let own_objects = home.join("objects");
         std::fs::create_dir_all(&own_objects).context("creating the object folder")?;
         let objects = vec![
@@ -70,6 +76,7 @@ impl Snapshot {
             git_dir,
             dir: home.join("tree"),
             base,
+            inside,
             tree,
             objects,
         };
@@ -122,6 +129,23 @@ impl Snapshot {
 
     pub fn base_text(&self, path: &str) -> Result<String> {
         git::run(&self.repo, &["show", &format!("{}:{path}", self.base)], &[])
+    }
+}
+
+const USUAL_BASES: [&str; 5] = [
+    "origin/HEAD",
+    "origin/main",
+    "origin/master",
+    "main",
+    "master",
+];
+
+/// The merge base with the main branch, by the names it usually has.
+fn usual_base(repo: &Path) -> Result<String> {
+    let merge_base = |name: &&str| git::run(repo, &["merge-base", "HEAD", name], &[]).ok();
+    match USUAL_BASES.iter().find_map(merge_base) {
+        Some(commit) => Ok(commit.trim().to_string()),
+        None => bail!("no main branch found: name what the change starts from with --base"),
     }
 }
 

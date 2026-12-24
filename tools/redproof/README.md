@@ -3,19 +3,32 @@
 Does a test go red when the change is taken out? `redproof` answers it for every function a
 branch changed, by running the tests, not by reading them.
 
+Install it from the root of this repository, and again after each change to it:
+
 ```
-redproof <repo or worktree> --base origin/next
+cargo install --path . --bin redproof
 ```
 
-It checks the working tree, uncommitted changes included, against the merge base with `--base`.
+Then, from any folder of a Rust project under git:
+
+```
+redproof --tests-only   # while writing tests: does each new one fail on the old code?
+redproof --quick        # at the end: does some changed function lack a test?
+redproof                # the same, with the tests that were there before too
+```
+
+It checks the working tree, uncommitted changes included, against where the branch left the main
+one. For another start, name it: `--base origin/next`. Another folder goes first:
+`redproof ../other-worktree --quick`.
 
 ## Reading the answer
 
-The first line counts the new tests and the changes that got no check. Those that `test new files or modules` run new code from
+The first line counts the new tests, the functions that no test notices and the changes that got
+no check. Those that `test new files or modules` run new code from
 a place the old code does not have, so they could not be tried on it.
 
-Then one line for each thing to know, `TAG subject | note`. New tests come first, then functions as
-`name:line`, one on each line. Only `UNCHECKED` and `NO TIME` list several.
+Then one line for each thing to know, `TAG subject | note`, with functions as `name:line`. The
+functions without a test come first and what is proven last. Only `UNCHECKED` and `NO TIME` list several.
 
 - `PROVEN`: this test fails when this function alone gets its old body back. Others may too.
 - `MIXED`: this test fails when this function alone goes back, but passes on the whole old
@@ -55,7 +68,8 @@ when there is no report, with the reason on stderr.
   the change, and does not say which functions lack a test: run `--quick` for that at the end.
 - `--limit <seconds>`: time for running tests in each workspace, 600 by default. Builds come
   on top. What has no answer by then is reported as such.
-- `--cargo-dir <folder>`: the Cargo workspace, when it is not at the root of the repository.
+- `--cargo-dir <folder>`: the Cargo workspace, from the top of the repository. By default, the
+  one that holds the folder where it runs.
   For a change over several, name each one, `--cargo-dir . --cargo-dir vendor/x`: they run one
   after the other and give one report, with the best answer for each function.
 - `-j`, `--test-threads`: cores for the build and tests at the same time.
@@ -86,6 +100,8 @@ Answers are saved as they come in `<home>/report.txt`, which stderr names at the
 
 - `PROVEN` means that a test notices this change. The old body runs next to the other new
   code, so the failure need not be the bug of the issue.
+- A clean report does not mean well tested. It takes this change out and nothing else, so it
+  cannot tell that no test joins two features, such as two branches that were tested alone.
 - Doctests are not run. Property tests run with one fixed seed.
 - A test that fails at random can still count as red on the old code: it takes two passes with
   the change and three failures without it.

@@ -52,6 +52,15 @@ impl Repo {
         self.redproof_with(&[])
     }
 
+    /// As typed in that folder, with nothing named.
+    fn redproof_in(&self, folder: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_redproof"))
+            .current_dir(self.root().join(folder))
+            .env("REDPROOF_HOME", self.0.join("home"))
+            .output()
+            .expect("redproof")
+    }
+
     fn redproof_with(&self, extra: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_redproof"))
             .arg(self.root())
@@ -146,7 +155,10 @@ fn every_change_gets_its_verdict() {
     let unchecked = |needle: &str| line(&report, needle).starts_with("UNCHECKED src/lib.rs | ");
     assert!(unchecked("signature changed: not_alone, signature"));
     assert!(unchecked("goes back only in calls_gone: gone"));
-    assert!(line(&report, "redproof against").ends_with("; 4 changes without a check"));
+    assert!(line(&report, "redproof against")
+        .ends_with("; 2 functions that no test notices; 4 changes without a check"));
+    let first = report.lines().nth(1).expect("a second line");
+    assert!(first.contains(" unproven:"), "{report}");
     let saved = std::fs::read_to_string(repo.0.join("home/report.txt")).expect("saved");
     assert_eq!(saved.as_bytes(), output.stdout);
     assert!(line(&report, " calls_gone:").starts_with("PROVEN"));
@@ -602,6 +614,45 @@ fn tests_only_tells_what_the_new_tests_do_on_the_old_code() {
     );
     assert!(line(&report, "skipped").starts_with("NOT RUN"), "{report}");
     assert!(!report.contains("UNCLEAR"), "{report}");
+}
+
+#[test]
+fn it_finds_the_main_branch_and_the_workspace_from_any_folder() {
+    let repo = Repo::new("anywhere");
+    std::fs::remove_file(repo.root().join("Cargo.toml")).expect("remove");
+    repo.write(
+        "app/Cargo.toml",
+        "[workspace]\nmembers = [\"one\"]\nresolver = \"2\"\n",
+    );
+    repo.write(
+        "app/one/Cargo.toml",
+        "[package]\nname = \"one\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write("app/one/src/lib.rs", "pub fn a() -> u8 { 1 }\n");
+    repo.commit();
+    repo.git(&["branch", "-m", "master"]);
+    repo.git(&["checkout", "-q", "-b", "fix"]);
+    repo.write("app/one/src/lib.rs", "pub fn a() -> u8 { 2 }\n");
+    repo.write(
+        "app/one/tests/it.rs",
+        "#[test] fn two() { assert_eq!(one::a(), 2); }\n",
+    );
+    // Committed, so only the main branch tells what changed.
+    repo.commit();
+    for folder in ["app", "app/one/src"] {
+        let output = repo.redproof_in(folder);
+        let report = text(&output);
+        assert_eq!(output.status.code(), Some(0), "{folder}: {report}");
+        assert!(line(&report, " a:").starts_with("PROVEN"), "{report}");
+    }
+    let above = repo.redproof_in("");
+    assert_eq!(above.status.code(), Some(2));
+    assert!(text(&above).contains("name the one that has it with --cargo-dir"));
+
+    repo.git(&["branch", "-m", "master", "trunk"]);
+    let output = repo.redproof_in("app");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output).contains("no main branch found"));
 }
 
 #[test]

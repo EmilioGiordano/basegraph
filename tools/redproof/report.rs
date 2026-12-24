@@ -87,9 +87,10 @@ impl Report {
 
     pub fn text(&self) -> String {
         let mut out = self.header();
+        let settled = self.site_lines(&mut out);
         self.test_lines(&mut out);
-        self.site_lines(&mut out);
         self.fixed_lines(&mut out);
+        out.push_str(&settled);
         self.legend(&mut out);
         out
     }
@@ -132,7 +133,10 @@ impl Report {
     }
 
     /// One line for every function, but those without an answer share the one of their file.
-    fn site_lines(&self, out: &mut String) {
+    /// Gives back the lines that need no look, for the end.
+    fn site_lines(&self, out: &mut String) -> String {
+        let mut settled = String::new();
+        let mut doubts = String::new();
         let mut lacking: Vec<(&str, &str, usize, String)> = Vec::new();
         let mut cut: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         let mut new = 0;
@@ -144,17 +148,17 @@ impl Report {
             let place = format!("{} {name}", site.file);
             let (tag, note) = match verdict {
                 Verdict::Proven(by) => {
-                    line(out, "PROVEN", &place, by);
+                    line(&mut settled, "PROVEN", &place, by);
                     continue;
                 }
                 Verdict::Hangs(by) => {
                     let note = format!("without the change this does not finish: {by}");
-                    line(out, "TIMEOUT", &place, &note);
+                    line(&mut doubts, "TIMEOUT", &place, &note);
                     continue;
                 }
                 Verdict::Mixed(by) => {
                     let note = format!("fails with only this gone, passes on the old code: {by}");
-                    line(out, "MIXED", &place, &note);
+                    line(&mut doubts, "MIXED", &place, &note);
                     continue;
                 }
                 Verdict::NewCode(1..) => {
@@ -174,12 +178,14 @@ impl Report {
         for (tag, _, _, text) in lacking {
             let _ = writeln!(out, "{tag:<9} {text}");
         }
+        out.push_str(&doubts);
         for (file, names) in cut {
             line(out, "NO TIME", file, &names.join(", "));
         }
         if new > 0 {
-            let _ = writeln!(out, "{:<9} {new} functions, all run by tests", "NEW");
+            let _ = writeln!(settled, "{:<9} {new} functions, all run by tests", "NEW");
         }
+        settled
     }
 
     fn fixed_lines(&self, out: &mut String) {
@@ -238,6 +244,16 @@ impl Report {
             if tests > 0 {
                 let _ = write!(out, ", {tests} {what}");
             }
+        }
+        let lacks = |v: &Verdict| {
+            matches!(
+                v,
+                Verdict::Unproven(_) | Verdict::Unreached | Verdict::NewCode(0)
+            )
+        };
+        let lacking = self.sites.iter().filter(|(_, v)| lacks(v)).count();
+        if lacking > 0 {
+            let _ = write!(out, "; {lacking} functions that no test notices");
         }
         if !self.fixed.is_empty() {
             let _ = write!(out, "; {} changes without a check", self.fixed.len());

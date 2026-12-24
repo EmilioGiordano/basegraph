@@ -37,21 +37,23 @@ use snapshot::{ChangedFile, Snapshot};
 #[derive(Parser)]
 #[command(
     name = "redproof",
+    version,
     about = "Prove that tests fail without the change they cover"
 )]
 struct Cli {
     /// Repository or worktree to check, uncommitted changes included.
     #[arg(default_value = ".")]
     repo: PathBuf,
-    /// The change is everything since the merge base with this revision.
-    #[arg(long, default_value = "origin/main")]
-    base: String,
+    /// The change is everything since the merge base with this revision (default: the main
+    /// branch).
+    #[arg(long)]
+    base: Option<String>,
     /// Packages whose tests run (default: the ones the diff touches).
     #[arg(short, long = "package")]
     packages: Vec<String>,
-    /// Folder of the Cargo workspace inside the repository. Name it more than once to get
-    /// one report over several workspaces.
-    #[arg(long = "cargo-dir", default_value = ".")]
+    /// Folder of the Cargo workspace, from the top of the repository (default: the one that
+    /// holds the folder to check). Name it more than once to get one report over several.
+    #[arg(long = "cargo-dir")]
     cargo_dirs: Vec<PathBuf>,
     /// Folder for the checkout, the build and scratch files.
     #[arg(long, env = "REDPROOF_HOME")]
@@ -117,7 +119,7 @@ fn run(cli: &Cli) -> Result<report::Report> {
     lock.lock().context("waiting for another redproof")?;
 
     let mut clock = Clock::new(cli.timings);
-    let snapshot = Snapshot::take(&repo, &cli.base, &home)?;
+    let snapshot = Snapshot::take(&repo, cli.base.as_deref(), &home)?;
     let files = snapshot.changed_files()?;
     let mut changes = read_changes(&snapshot, &files)?;
     clock.lap("snapshot and diff");
@@ -129,7 +131,11 @@ fn run(cli: &Cli) -> Result<report::Report> {
         });
     }
 
-    let targets = workspaces::choose(&snapshot.dir, &cli.cargo_dirs, &cli.packages, &files)?;
+    let dirs = match cli.cargo_dirs.as_slice() {
+        [] => vec![workspaces::around(&snapshot.dir, &snapshot.inside)?],
+        dirs => dirs.to_vec(),
+    };
+    let targets = workspaces::choose(&snapshot.dir, &dirs, &cli.packages, &files)?;
     let saved = home.join("report.txt");
     // One of an earlier run would be taken for this one's.
     let _ = std::fs::remove_file(&saved);

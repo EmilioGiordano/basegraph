@@ -16,6 +16,18 @@ pub struct Target {
     pub packages: Vec<String>,
 }
 
+/// The workspace that holds the folder `inside` of the checkout, as Cargo would find it.
+pub fn around(root: &Path, inside: &Path) -> Result<PathBuf> {
+    let mut above = inside.ancestors();
+    let Some(near) = above.find(|d| root.join(d).join("Cargo.toml").exists()) else {
+        bail!("no Cargo.toml in this folder or above: name the one that has it with --cargo-dir");
+    };
+    let found = workspace(&root.join(near))?.root;
+    // A workspace above the repository is not in the checkout.
+    let dir = found.strip_prefix(root).unwrap_or(near);
+    Ok(dir.to_path_buf())
+}
+
 /// `named` packages go to the workspaces that have them. Without any, the ones the diff
 /// touches are taken.
 pub fn choose(
