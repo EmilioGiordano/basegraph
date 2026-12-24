@@ -628,6 +628,10 @@ fn tests_only_tells_what_the_new_tests_do_on_the_old_code() {
     );
     assert!(line(&report, "skipped").starts_with("NOT RUN"), "{report}");
     assert!(!report.contains("UNCLEAR"), "{report}");
+
+    repo.write("tests/ui/bad.rs", "fn main( {\n");
+    let report = text(&repo.redproof_with(&["--tests-only"]));
+    assert!(line(&report, "bad.rs").starts_with("UNCHECKED"), "{report}");
 }
 
 #[test]

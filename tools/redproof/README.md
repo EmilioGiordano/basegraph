@@ -77,7 +77,7 @@ when there is no report, with the reason on stderr.
   For a change over several, name each one, `--cargo-dir . --cargo-dir vendor/x`: they run one
   after the other and give one report, with the best answer for each function.
 - `-j`, `--test-threads`: cores for the build and tests at the same time.
-- `--home <folder>`: where it builds. By default one folder in the user cache for all the
+- `--home <folder>`: where it builds, as a path without `..`. By default one folder in the user cache for all the
   worktrees of a repository. Runs in the same folder wait for each other.
 - `--timings`: where the time went.
 

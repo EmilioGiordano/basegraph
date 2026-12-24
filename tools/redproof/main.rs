@@ -277,8 +277,11 @@ impl Session<'_> {
         let mut report = old.new_tests(&snapshot.dir, new_tests, &tested)?;
         clock.lap("new tests on the old code");
         report.base = snapshot.base.clone();
-        // Tests that a macro makes have no name to look for.
-        let unseen = |f: &&Fixed| f.reason.contains("tests that have no name here");
+        // Tests that a macro makes have no name to look for, nor those of a file nobody can read.
+        let unseen = |f: &&Fixed| {
+            let hides = ["tests that have no name here", "not parseable as Rust"];
+            hides.iter().any(|h| f.reason.contains(h))
+        };
         report.fixed = changes.fixed.iter().filter(unseen).cloned().collect();
         report.unfinished = true;
         save(&report);
