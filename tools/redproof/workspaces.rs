@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::build::{workspace, Package};
+use crate::build::{workspace, Package, Program, TestBinary};
 use crate::is_rust;
 use crate::sites::NewTest;
 use crate::snapshot::ChangedFile;
+use crate::test_files::Modules;
 
 pub struct Target {
     pub dir: PathBuf,
@@ -54,6 +55,47 @@ pub fn choose(
         bail!("no --cargo-dir has the package {name}");
     }
     Ok(targets)
+}
+
+impl Target {
+    /// Folders of the tested packages, also of one that had nothing to build.
+    pub fn package_dirs(&self, built: &[TestBinary]) -> BTreeSet<PathBuf> {
+        let known = workspace(&self.dir).map_or_else(|_| Vec::new(), |w| w.packages);
+        let named = known
+            .into_iter()
+            .filter(|p| self.packages.contains(&p.name));
+        let built = built.iter().map(|b| b.package_dir.clone());
+        named.map(|p| p.dir).chain(built).collect()
+    }
+
+    /// The programs that hold the new tests, or the product code alone when there are none.
+    /// `None` when that cannot be told, and then all of them are needed.
+    pub fn programs(&self, root: &Path, new_tests: &[NewTest]) -> Option<Vec<Program>> {
+        let known = workspace(&self.dir).ok()?.packages;
+        let named = |name: &String| known.iter().find(|p| p.name == *name);
+        let packages: Vec<&Package> = self.packages.iter().map(named).collect::<Option<_>>()?;
+        let files: BTreeSet<PathBuf> = new_tests.iter().map(|t| root.join(&t.file)).collect();
+        let mut left: BTreeSet<&PathBuf> = files
+            .iter()
+            .filter(|f| packages.iter().any(|p| f.starts_with(&p.dir)))
+            .collect();
+        let all = packages.iter().flat_map(|p| &p.programs);
+        if left.is_empty() {
+            let product = all.filter(|p| p.is_product() && !p.conditional);
+            return Some(product.cloned().collect());
+        }
+        let mut needed = Vec::new();
+        for program in all {
+            let modules = Modules::from(&program.source);
+            let held: Vec<&PathBuf> = files.iter().filter(|f| modules.lead_to(f)).collect();
+            if !held.is_empty() {
+                needed.push(program.clone());
+                left.retain(|f| !held.contains(f));
+            }
+        }
+        let sure = left.is_empty() && !needed.iter().any(|p| p.conditional);
+        sure.then_some(needed)
+    }
 }
 
 fn touched(root: &Path, packages: &[Package], files: &[ChangedFile]) -> Result<Vec<String>> {

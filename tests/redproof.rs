@@ -513,6 +513,19 @@ fn a_test_that_fails_in_turns_proves_nothing() {
     );
 }
 
+/// Their names. Where Cargo puts what it builds depends on its version.
+fn files_below(folder: &std::path::Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(folder).expect("folder").flatten() {
+        if entry.path().is_dir() {
+            names.extend(files_below(&entry.path()));
+        } else {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names
+}
+
 #[test]
 fn quick_runs_only_the_new_tests() {
     let repo = Repo::new("quick");
@@ -531,13 +544,38 @@ fn quick_runs_only_the_new_tests() {
     );
     repo.write(
         "tests/new.rs",
-        "#[test] fn two() { assert_eq!(demo::a(), 2); }\n",
+        "#[path = \"deep/more.rs\"] mod more;\n#[test] fn two() { assert_eq!(demo::a(), 2); }\n",
     );
+    repo.write("tests/deep/more.rs", "");
+    let built = |name: &str| {
+        let names = files_below(&repo.0.join("home/target"));
+        names.iter().any(|f| f.starts_with(name))
+    };
     let report = text(&repo.redproof_with(&["--quick"]));
+    assert!(built("new-") && !built("old-"), "{report}");
     assert!(report.contains(" 1 tests run;"), "{report}");
     assert!(line(&report, " a:").starts_with("PROVEN"));
     assert!(line(&report, " b:").starts_with("UNREACHED"));
     assert!(line(&text(&repo.redproof()), " b:").starts_with("UNPROVEN"));
+}
+
+#[test]
+fn quick_finds_a_test_in_a_module_that_a_macro_declares() {
+    let repo = Repo::new("quick_macro");
+    let hidden = "macro_rules! file { ($name:ident) => { mod $name; } }\nfile!(hidden);\n";
+    repo.write("src/lib.rs", "pub fn a() -> u8 { 1 }\n");
+    repo.write("tests/it/main.rs", hidden);
+    repo.write("tests/it/hidden.rs", "");
+    repo.commit();
+    repo.write("src/lib.rs", "pub fn a() -> u8 { 2 }\n");
+    let unreached = text(&repo.redproof_with(&["--quick"]));
+    assert!(line(&unreached, " a:").starts_with("UNREACHED"));
+    repo.write(
+        "tests/it/hidden.rs",
+        "#[test] fn two() { assert_eq!(demo::a(), 2); }\n",
+    );
+    let report = text(&repo.redproof_with(&["--quick"]));
+    assert!(line(&report, " a:").starts_with("PROVEN"), "{report}");
 }
 
 #[test]

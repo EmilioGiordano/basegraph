@@ -46,8 +46,8 @@ when there is no report, with the reason on stderr.
 
 - `-p <package>`: the tests to run. By default, those of the packages the diff touches. Tests
   of dependents count only when named.
-- `--quick`: only the new and changed tests. For a fix with its tests, in a package whose
-  other tests are slow.
+- `--quick`: builds and runs only the new and changed tests. For a fix with its tests, in a
+  package whose other tests are slow or many.
 - `--limit <seconds>`: time for running tests in each workspace, 600 by default. Builds come
   on top. What has no answer by then is reported as such.
 - `--cargo-dir <folder>`: the Cargo workspace, when it is not at the root of the repository.

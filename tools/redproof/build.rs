@@ -1,5 +1,6 @@
 //! Compiling the instrumented checkout and tying compiler errors back to sites.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +14,33 @@ use crate::cargo::cargo_bin;
 pub struct Package {
     pub name: String,
     pub dir: PathBuf,
+    pub programs: Vec<Program>,
+}
+
+/// What Cargo makes one test executable of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub kind: String,
+    pub name: String,
+    pub source: PathBuf,
+    /// Cargo leaves it out without some feature, but fails when it is asked for by name.
+    pub conditional: bool,
+}
+
+impl Program {
+    pub fn is_product(&self) -> bool {
+        !matches!(self.kind.as_str(), "test" | "bench" | "example")
+    }
+
+    fn arguments(&self) -> Vec<&str> {
+        match self.kind.as_str() {
+            "test" => vec!["--test", &self.name],
+            "bench" => vec!["--bench", &self.name],
+            "example" => vec!["--example", &self.name],
+            "bin" => vec!["--bin", &self.name],
+            _ => vec!["--lib"],
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +88,11 @@ pub fn workspace(dir: &Path) -> Result<Workspace> {
             dir: Path::new(p["manifest_path"].as_str()?)
                 .parent()?
                 .to_path_buf(),
+            programs: p["targets"]
+                .as_array()?
+                .iter()
+                .filter_map(program)
+                .collect(),
         })
     };
     let root = meta["workspace_root"].as_str();
@@ -69,18 +102,43 @@ pub fn workspace(dir: &Path) -> Result<Workspace> {
     })
 }
 
-/// `root` is the checkout and `dir` the Cargo workspace in it.
+fn program(target: &Value) -> Option<Program> {
+    if target["test"] != true {
+        return None;
+    }
+    let needs = target["required-features"].as_array();
+    Some(Program {
+        kind: target["kind"][0].as_str()?.to_string(),
+        name: target["name"].as_str()?.to_string(),
+        source: PathBuf::from(target["src_path"].as_str()?),
+        conditional: needs.is_some_and(|n| !n.is_empty()),
+    })
+}
+
+/// `root` is the checkout and `dir` the Cargo workspace in it. Without `programs`, all of them
+/// are built.
 pub fn build_tests(
     root: &Path,
     dir: &Path,
     target_dir: &Path,
     packages: &[String],
+    programs: Option<&[Program]>,
     jobs: Option<usize>,
 ) -> Result<Build> {
     let mut cmd = Command::new(cargo_bin());
     cmd.args(["test", "--no-run", "--message-format=json", "--quiet"]);
     for package in packages {
         cmd.args(["-p", package]);
+    }
+    if let Some(programs) = programs {
+        // The old code may lack some.
+        let mut there = programs.iter().filter(|p| p.source.exists()).peekable();
+        if there.peek().is_none() {
+            return Ok(Build::Ready(Vec::new()));
+        }
+        // Cargo refuses to hear `--lib` twice.
+        let arguments: BTreeSet<Vec<&str>> = there.map(Program::arguments).collect();
+        cmd.args(arguments.into_iter().flatten());
     }
     if let Some(jobs) = jobs {
         cmd.args(["-j", &jobs.to_string()]);

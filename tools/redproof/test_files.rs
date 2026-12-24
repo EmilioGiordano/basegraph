@@ -61,6 +61,12 @@ impl Modules {
         out
     }
 
+    /// Whether the `mod` lines lead to `file`.
+    pub fn lead_to(&self, file: &Path) -> bool {
+        let known = file.canonicalize();
+        known.is_ok_and(|file| self.files.contains_key(&file))
+    }
+
     pub fn prefixes(&self, file: &Path) -> Vec<String> {
         let found = file.canonicalize().ok().and_then(|f| self.files.get(&f));
         // A macro can hide the `mod` line, and then the usual layout has to do.

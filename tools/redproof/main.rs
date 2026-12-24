@@ -71,7 +71,7 @@ struct Cli {
     /// is left without an answer then is reported as such.
     #[arg(long, default_value_t = 600)]
     limit: u64,
-    /// Run only the new and changed tests.
+    /// Build and run only the new and changed tests.
     #[arg(long)]
     quick: bool,
     /// Print where the time went to stderr.
@@ -187,7 +187,21 @@ impl Session<'_> {
     ) -> Result<Checked> {
         let Session { cli, snapshot, .. } = self;
         let target = self.home.join("target");
-        let build = || build::build_tests(&snapshot.dir, &on.dir, &target, &on.packages, cli.jobs);
+        let programs = match cli.quick {
+            true => on.programs(&snapshot.dir, &changes.new_tests),
+            false => None,
+        };
+        let build = || {
+            let programs = programs.as_deref();
+            build::build_tests(
+                &snapshot.dir,
+                &on.dir,
+                &target,
+                &on.packages,
+                programs,
+                cli.jobs,
+            )
+        };
         let built = build_instrumented(snapshot, &mut changes, build);
         snapshot.restore()?;
         let runner = Runner {
@@ -221,7 +235,7 @@ impl Session<'_> {
         snapshot.restore()?;
         Ok(Checked {
             report: report?,
-            tested: runner.binaries.into_iter().map(|b| b.package_dir).collect(),
+            tested: on.package_dirs(&runner.binaries),
         })
     }
 }
