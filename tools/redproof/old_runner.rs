@@ -14,7 +14,8 @@ use crate::runner::{Limit, Listed, Outcome, Runner, TestCase};
 use crate::sites::NewTest;
 use crate::test_files::package_dir;
 
-pub const NO_TIME: TestVerdict = TestVerdict::Unclear("the time was over first");
+pub const TIME_OVER: &str = "the time was over first";
+pub const NO_TIME: TestVerdict = TestVerdict::Unclear(TIME_OVER);
 const NOT_FOUND: TestVerdict = TestVerdict::Unclear("not found under this name in the old code");
 
 const NEW_MANIFEST: &str = "passes on the old code, but with the new Cargo.toml or Cargo.lock";
@@ -65,7 +66,7 @@ impl OldRunner {
             Outcome::Pass if built.new_manifest => OnOld::Unknown(NEW_MANIFEST),
             Outcome::Pass => OnOld::Passes,
             Outcome::Fail | Outcome::TimedOut => OnOld::Fails,
-            Outcome::Cut => OnOld::Unknown("the time was over first"),
+            Outcome::Cut => OnOld::Unknown(TIME_OVER),
         })
     }
 

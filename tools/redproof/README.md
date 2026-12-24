@@ -24,13 +24,15 @@ one. For another start, name it: `--base origin/next`. Another folder goes first
 ## Reading the answer
 
 The first line counts the new tests, the functions that no test notices and the changes that got
-no check. Those that `test new files or modules` run new code from
-a place the old code does not have, so they could not be tried on it.
+no check. New tests that `test new files or modules` run new code from a place the old code does
+not have, so they could not be tried on it.
 
 Then one line for each thing to know, `TAG subject | note`, with functions as `name:line`. The
-functions without a test come first and what is proven last. Only `UNCHECKED` and `NO TIME` list several.
+functions without a test come first and what is proven last. `UNCHECKED`, `NO TIME`, `NOT RUN` and `NOT TRIED` list
+several in a line.
 
-- `PROVEN`: this test fails when this function alone gets its old body back. Others may too.
+- `PROVEN`: this test fails when this function alone gets its old body back, and it
+  fails on the whole old code too, or uses something the old code does not have. Others may too.
 - `LIKELY`: the same, but this test could not be tried on the whole old code, for the reason
   given. It may be a `MIXED`.
 - `MIXED`: this test fails when this function alone goes back, but passes on the whole old

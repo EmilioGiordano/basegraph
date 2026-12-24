@@ -1,6 +1,6 @@
 //! A copy of the working tree, uncommitted changes included, that is safe to rewrite.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
@@ -135,6 +135,9 @@ impl Snapshot {
 
 /// Before anything is written to `home`.
 pub fn check_apart(repo: &Path, home: &Path) -> Result<()> {
+    if home.components().any(|c| c == Component::ParentDir) {
+        bail!("--home must be a path without ..");
+    }
     let (repo, home) = (resolved(&top_of(repo)?), resolved(home));
     if home.starts_with(&repo) || repo.starts_with(&home) {
         bail!("--home must be a folder apart from the repository");

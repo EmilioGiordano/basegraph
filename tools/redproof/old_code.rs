@@ -62,7 +62,9 @@ pub fn build(
         } else if for_tests {
             if let (Some(path), true) = (&file.path, is_rust(file)) {
                 let path = snapshot.dir.join(path);
-                write(&path, &split_imports(&read_source(&path)?)?)?;
+                let text = read_source(&path)?;
+                // One that does not parse, such as a sample of broken code, stays as it is.
+                write(&path, &split_imports(&text).unwrap_or(text))?;
                 with_tests.push((path, true));
             }
         } else if is_manifest(file.name()) {
@@ -159,7 +161,8 @@ fn put_back(snapshot: &Snapshot, file: &ChangedFile) -> Result<(Option<PathBuf>,
     };
     let old = old_source(snapshot, old_path)?;
     let (text, modules) = match file.path {
-        Some(_) => with_tests_of(&new, old)?,
+        // Without the new tests when one of the two does not parse.
+        Some(_) => with_tests_of(&new, old.clone()).unwrap_or((old, Modules::default())),
         None => (old, Modules::default()),
     };
     let path = snapshot.dir.join(old_path);
@@ -206,10 +209,10 @@ fn drop_broken(path: &Path, whole: bool, errors: &[CompileError]) -> Result<Opti
         return Ok(None);
     }
     let mut text = read_source(path)?;
-    let broken = broken_units(&text, whole, &lines)?;
-    if broken.is_empty() {
-        return Ok(None);
-    }
+    let broken = match broken_units(&text, whole, &lines) {
+        Ok(broken) if !broken.is_empty() => broken,
+        _ => return Ok(None),
+    };
     for unit in &broken {
         blank(&mut text, &unit.range);
     }

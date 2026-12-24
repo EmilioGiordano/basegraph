@@ -9,7 +9,7 @@ use anyhow::Result;
 use crate::build::TestBinary;
 use crate::instrument::ALL;
 use crate::old_code::OldCode;
-use crate::old_runner::{OldRunner, NO_TIME};
+use crate::old_runner::{OldRunner, NO_TIME, TIME_OVER};
 use crate::report::{Report, TestVerdict, Verdict};
 use crate::runner::{Baseline, Limit, Listed, Outcome, Runner, TestCase};
 use crate::sites::{Changes, NewTest, Old, Site};
@@ -170,7 +170,9 @@ pub fn judge(
 
     report.cut = bench.cut_short()
         || report.new_tests.iter().any(|(_, v)| *v == NO_TIME)
-        || judged.iter().any(|j| j.verdict == Verdict::Cut);
+        || judged
+            .iter()
+            .any(|j| matches!(j.verdict, Verdict::Cut | Verdict::Likely(_, TIME_OVER)));
     report.sites = judged.into_iter().map(|j| (j.site, j.verdict)).collect();
     if let Some(OldCode::Impossible(why)) = old.map(OldRunner::into_built) {
         report.old_code_error = Some(why);
@@ -275,7 +277,7 @@ fn doubt(
         (None, None) => match bench.run(*first, Some(ALL), bench.timeout(*first))? {
             Outcome::Pass => OnOld::Passes,
             Outcome::Fail | Outcome::TimedOut => OnOld::Fails,
-            Outcome::Cut => OnOld::Unknown("the time was over first"),
+            Outcome::Cut => OnOld::Unknown(TIME_OVER),
         },
     };
     // The others failed only once here, so they need a failure on the old code.
@@ -293,12 +295,12 @@ fn known(verdict: TestVerdict) -> OnOld {
     match verdict {
         TestVerdict::NeverRed => OnOld::Passes,
         TestVerdict::Unclear(why) => OnOld::Unknown(why),
-        TestVerdict::Homeless => OnOld::Unknown("the old code has no place for it"),
+        // It may run new code and yet pass without it.
+        TestVerdict::Homeless | TestVerdict::NewPlace => {
+            OnOld::Unknown("it has no place for this test")
+        }
         TestVerdict::Flaky => OnOld::Unknown("it is flaky"),
-        TestVerdict::Red
-        | TestVerdict::Hangs
-        | TestVerdict::NeedsChange
-        | TestVerdict::NewPlace => OnOld::Fails,
+        TestVerdict::Red | TestVerdict::Hangs | TestVerdict::NeedsChange => OnOld::Fails,
     }
 }
 

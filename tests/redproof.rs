@@ -161,8 +161,8 @@ fn every_change_gets_its_verdict() {
     assert!(first.contains(" unproven:"), "{report}");
     let saved = std::fs::read_to_string(repo.0.join("home/report.txt")).expect("saved");
     assert_eq!(saved.as_bytes(), output.stdout);
-    assert!(line(&report, " calls_gone:").starts_with("PROVEN"));
-    assert!(line(&report, " calls_gone:").contains("(with gone)"));
+    assert!(line(&report, "lib.rs calls_gone:").starts_with("PROVEN"));
+    assert!(line(&report, "lib.rs calls_gone:").contains("(with gone)"));
     assert!(report.contains("NEVER RED unproven_keeps_small_values"));
     assert!(line(&report, "NOT RUN").contains("tests/it.rs"));
     assert!(line(&report, "NOT RUN").ends_with("ignored or left out by a cfg: skipped"));
@@ -281,8 +281,11 @@ fn a_flaky_test_and_a_constant_get_the_right_verdict() {
     );
     let output = repo.redproof();
     let report = text(&output);
-    assert!(line(&report, " small:").starts_with("PROVEN"), "{report}");
-    assert!(line(&report, " small:").contains("(with const LIMIT)"));
+    assert!(
+        line(&report, "lib.rs small:").starts_with("PROVEN"),
+        "{report}"
+    );
+    assert!(line(&report, "lib.rs small:").contains("(with const LIMIT)"));
     assert!(
         line(&report, "UNCHECKED").contains("item changed, goes back only in small: const LIMIT")
     );
@@ -824,6 +827,57 @@ fn a_test_that_only_fails_on_a_mix_of_old_and_new_is_no_proof() {
         &[(" write:", "LIKELY"), (" read:", "LIKELY")],
     );
     assert!(!report.contains("PROVEN"), "{report}");
+    // Its test runs new code, and would pass on the old one all the same.
+    let by_factor = |rest: &str| {
+        format!("pub fn write(x: u32) -> u32 {{ x * factor() }}\npub fn read(x: u32) -> u32 {{ x / factor() }}\n{rest}")
+    };
+    let factor = "pub fn factor() -> u32 { 2 }\n";
+    let roundtrip = "#[test] fn comes_back() { assert_eq!(crate::read(crate::write(8)), 8); }\n";
+    check(
+        "mixed_new_module",
+        &[("src/lib.rs", &lib(1, ""))],
+        &[
+            (
+                "src/lib.rs",
+                &by_factor(&format!("{factor}#[cfg(test)]\nmod roundtrip;\n")),
+            ),
+            ("src/roundtrip.rs", roundtrip),
+        ],
+        &mixed,
+    );
+    // Product code that the old crate has no module for, so the test has no place there.
+    let report = check(
+        "mixed_new_place",
+        &[("src/lib.rs", &lib(1, ""))],
+        &[
+            ("src/lib.rs", &by_factor("mod fresh;\nuse fresh::factor;\n")),
+            (
+                "src/fresh.rs",
+                &format!("{factor}#[cfg(test)]\nmod tests {{ {roundtrip} }}\n"),
+            ),
+        ],
+        &[(" write:", "LIKELY"), (" read:", "LIKELY")],
+    );
+    assert!(!report.contains("PROVEN"), "{report}");
+}
+
+#[test]
+fn files_that_do_not_parse_do_not_stop_the_old_build() {
+    let test = "#[test] fn two() { assert!(demo::a() != 1); }\n";
+    check(
+        "unparsable",
+        &[
+            ("src/lib.rs", "pub fn a() -> u8 { 1 }\n"),
+            ("src/sample.rs", "fn {\n"),
+        ],
+        &[
+            ("src/lib.rs", "pub fn a() -> u8 { 2 }\npub fn extra() {}\n"),
+            ("src/sample.rs", "fn { {\n"),
+            ("tests/ui/bad.rs", "fn main( {\n"),
+            ("tests/it.rs", test),
+        ],
+        &[(" a:", "PROVEN"), ("src/sample.rs", "UNCHECKED")],
+    );
 }
 
 #[test]
