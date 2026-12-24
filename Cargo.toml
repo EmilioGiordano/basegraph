@@ -11,7 +11,7 @@ syn = { version = "2.0", features = ["full", "extra-traits", "parsing", "visit"]
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
 quote = "1.0"
 anyhow = "1.0"
-clap = { version = "4.0", features = ["derive"] }
+clap = { version = "4.0", features = ["derive", "env"] }
 
 [lib]
 path = "src/lib.rs"
@@ -34,3 +34,8 @@ path = "tools/experiment_runner/main.rs"
 [[bin]]
 name = "scorer"
 path = "tools/scorer/main.rs"
+
+# Proves that the tests of a diff fail without it. Shares only tools/common.
+[[bin]]
+name = "redproof"
+path = "tools/redproof/main.rs"
