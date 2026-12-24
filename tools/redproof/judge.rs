@@ -126,7 +126,10 @@ pub fn judge(
 
     // When the diff is only bodies behind switches, all of them off is the old code already.
     let started = Instant::now();
-    let old = if changes.beyond_switches && !new_cases.is_empty() {
+    let proofs = judged
+        .iter()
+        .any(|j| matches!(j.verdict, Verdict::Proven(_)));
+    let old = if changes.beyond_switches && (proofs || !new_cases.is_empty()) {
         let built = old_code(&changes.new_tests)?;
         let end = end + started.elapsed();
         let old = OldRunner::new(built, runner, end)?;
@@ -146,10 +149,8 @@ pub fn judge(
                 (Some(Outcome::Fail | Outcome::TimedOut), _) => TestVerdict::Flaky,
                 (Some(Outcome::Pass), Some(old)) => {
                     let runs_new_code = !bench.baselines[&at].reached.is_disjoint(&missing);
-                    {
-                        let (case, home) = bench.case(at);
-                        old.verdict(&test, case, home, bench.timeout(at) * 3, runs_new_code)?
-                    }
+                    let (case, home) = bench.case(at);
+                    old.verdict(&test, case, home, bench.timeout(at) * 3, runs_new_code)?
                 }
                 (Some(Outcome::Pass), None) => match all_red.get(&at) {
                     None if without_all.cut => NO_TIME,
@@ -163,7 +164,7 @@ pub fn judge(
         }
     }
     for one in &mut judged {
-        doubt(one, &bench, &on_old, old.as_ref(), changes.beyond_switches)?;
+        doubt(one, &bench, &on_old, old.as_ref())?;
     }
     clock.lap("old code");
 
@@ -244,6 +245,14 @@ fn judge_sites(
     Ok(judged)
 }
 
+/// What a test that fails without one change does on the whole old code.
+pub enum OnOld {
+    Passes,
+    /// It fails, or uses something that the old code does not have.
+    Fails,
+    Unknown(&'static str),
+}
+
 /// One old body among new code can make a mix that never existed. A test that fails on it and
 /// passes on the whole old code shows nothing about the change.
 fn doubt(
@@ -251,34 +260,46 @@ fn doubt(
     bench: &Bench,
     on_old: &BTreeMap<usize, TestVerdict>,
     old: Option<&OldRunner>,
-    beyond_switches: bool,
 ) -> Result<()> {
-    if !matches!(one.verdict, Verdict::Proven(_)) {
+    let (Verdict::Proven(_), Some(first)) = (&one.verdict, one.failed.first()) else {
         return Ok(());
-    }
-    for (place, at) in one.failed.iter().enumerate() {
-        let passes = match (on_old.get(at), old) {
-            (Some(verdict), _) => *verdict == TestVerdict::NeverRed,
-            (None, Some(old)) => {
-                let (case, home) = bench.case(*at);
-                old.passes(case, home, bench.timeout(*at) * 3)?
-            }
-            (None, None) if beyond_switches => false,
-            (None, None) => bench.run(*at, Some(ALL), bench.timeout(*at))? == Outcome::Pass,
-        };
-        if !passes {
-            // Of those after the first, only a failure on the old code makes a proof.
-            let sure = place == 0 || on_old.get(at) == Some(&TestVerdict::Red);
-            if sure {
-                one.verdict = Verdict::Proven(bench.cases[*at].name.clone());
-                return Ok(());
-            }
+    };
+    let name = |at: usize| bench.cases[at].name.clone();
+    let answer = match (on_old.get(first), old) {
+        (Some(verdict), _) => known(*verdict),
+        (None, Some(old)) => {
+            let (case, home) = bench.case(*first);
+            old.existing(case, home, bench.timeout(*first) * 3)?
         }
-    }
-    if let Some(first) = one.failed.first() {
-        one.verdict = Verdict::Mixed(bench.cases[*first].name.clone());
-    }
+        // Without a build of the old code, all switches off is the same.
+        (None, None) => match bench.run(*first, Some(ALL), bench.timeout(*first))? {
+            Outcome::Pass => OnOld::Passes,
+            Outcome::Fail | Outcome::TimedOut => OnOld::Fails,
+            Outcome::Cut => OnOld::Unknown("the time was over first"),
+        },
+    };
+    // The others failed only once here, so they need a failure on the old code.
+    let red = |at: &&usize| on_old.get(*at) == Some(&TestVerdict::Red);
+    one.verdict = match (answer, one.failed[1..].iter().find(red)) {
+        (OnOld::Fails, _) => Verdict::Proven(name(*first)),
+        (_, Some(other)) => Verdict::Proven(name(*other)),
+        (OnOld::Passes, None) => Verdict::Mixed(name(*first)),
+        (OnOld::Unknown(why), None) => Verdict::Likely(name(*first), why),
+    };
     Ok(())
+}
+
+fn known(verdict: TestVerdict) -> OnOld {
+    match verdict {
+        TestVerdict::NeverRed => OnOld::Passes,
+        TestVerdict::Unclear(why) => OnOld::Unknown(why),
+        TestVerdict::Homeless => OnOld::Unknown("the old code has no place for it"),
+        TestVerdict::Flaky => OnOld::Unknown("it is flaky"),
+        TestVerdict::Red
+        | TestVerdict::Hangs
+        | TestVerdict::NeedsChange
+        | TestVerdict::NewPlace => OnOld::Fails,
+    }
 }
 
 fn plain(red: Red) -> TestVerdict {

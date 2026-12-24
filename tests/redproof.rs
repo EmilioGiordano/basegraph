@@ -585,10 +585,6 @@ fn tests_only_tells_what_the_new_tests_do_on_the_old_code() {
     assert!(text(&none).contains("No test was added or changed."));
 
     repo.write(
-        "src/fresh.rs",
-        "#[cfg(test)] mod tests { #[test] fn homeless() { assert_eq!(crate::a(), 2); } }\n",
-    );
-    repo.write(
         "tests/it.rs",
         "#[test] fn two() { assert_eq!(demo::a(), 2); }\n#[test] fn three() { assert_eq!(demo::b(), 3); }\n",
     );
@@ -596,9 +592,24 @@ fn tests_only_tells_what_the_new_tests_do_on_the_old_code() {
     let report = text(&good);
     assert_eq!(good.status.code(), Some(0), "{report}");
     assert!(
-        report.contains("new tests only; 3 new tests, 1 fail on the old code, 1 do not compile on it, 1 not tried"),
+        report.contains(
+            "new tests only; 2 new tests, 1 fail on the old code, 1 do not compile on it\n"
+        ),
         "{report}"
     );
+
+    repo.write(
+        "src/fresh.rs",
+        "#[cfg(test)] mod tests { #[test] fn homeless() { assert_eq!(crate::a(), 2); } }\n",
+    );
+    let new_place = repo.redproof_with(&["--tests-only"]);
+    let report = text(&new_place);
+    assert_eq!(new_place.status.code(), Some(1), "{report}");
+    assert!(
+        report.contains("3 new tests, 1 fail on the old code, 1 do not compile on it, 1 not tried"),
+        "{report}"
+    );
+    assert!(line(&report, "homeless").starts_with("NOT TRIED"));
     assert!(!report.contains("PROVEN"), "{report}");
 
     repo.write(
@@ -795,6 +806,66 @@ fn a_test_that_only_fails_on_a_mix_of_old_and_new_is_no_proof() {
         &mixed,
     );
     assert!(!report.contains("PROVEN"), "{report}");
+    // The same with no new test at all.
+    let more = lib(2, "pub fn extra() {}\n");
+    check(
+        "mixed_no_tests",
+        &[("src/lib.rs", &lib(1, "")), ("tests/it.rs", comes_back)],
+        &[("src/lib.rs", &more)],
+        &mixed,
+    );
+    // With another manifest the old code cannot tell.
+    let manifest =
+        "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nedition = \"2021\"\n[workspace]\n";
+    let report = check(
+        "mixed_manifest",
+        &[("src/lib.rs", &lib(1, "")), ("tests/it.rs", comes_back)],
+        &[("src/lib.rs", &more), ("Cargo.toml", manifest)],
+        &[(" write:", "LIKELY"), (" read:", "LIKELY")],
+    );
+    assert!(!report.contains("PROVEN"), "{report}");
+}
+
+#[test]
+fn a_home_inside_the_repository_is_refused_before_anything_is_written() {
+    let repo = Repo::new("home_inside");
+    repo.write("src/lib.rs", "pub fn a() {}\n");
+    repo.write("lock", "mine\n");
+    repo.commit();
+    let output = Command::new(env!("CARGO_BIN_EXE_redproof"))
+        .current_dir(repo.root())
+        .args(["--home", "."])
+        .output()
+        .expect("redproof");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        text(&output).contains("a folder apart"),
+        "{}",
+        text(&output)
+    );
+    let lock = std::fs::read_to_string(repo.root().join("lock")).expect("lock");
+    assert_eq!(lock, "mine\n");
+    assert!(!repo.root().join("scratch").exists());
+}
+
+#[test]
+fn a_run_with_nothing_to_check_or_that_fails_leaves_no_report() {
+    let repo = Repo::new("nothing");
+    repo.write("src/lib.rs", "pub fn a() -> u8 { 1 }\n");
+    repo.commit();
+    let nothing = repo.redproof();
+    assert_eq!(nothing.status.code(), Some(2));
+    assert!(text(&nothing).contains("nothing changed since"));
+
+    repo.write("src/lib.rs", "pub fn a() -> u8 { 2 }\n");
+    let report = text(&repo.redproof());
+    assert!(report.contains("only uncommitted changes were checked"));
+    let saved = repo.0.join("home/report.txt");
+    assert!(saved.exists());
+
+    repo.write("src/lib.rs", "pub fn a() -> u8 { missing }\n");
+    assert_eq!(repo.redproof().status.code(), Some(2));
+    assert!(!saved.exists());
 }
 
 #[test]

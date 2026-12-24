@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::build::TestBinary;
-use crate::judge::find_cases;
+use crate::judge::{find_cases, OnOld};
 use crate::old_code::OldCode;
 use crate::report::{Report, TestVerdict};
 use crate::runner::{Limit, Listed, Outcome, Runner, TestCase};
@@ -16,6 +16,8 @@ use crate::test_files::package_dir;
 
 pub const NO_TIME: TestVerdict = TestVerdict::Unclear("the time was over first");
 const NOT_FOUND: TestVerdict = TestVerdict::Unclear("not found under this name in the old code");
+
+const NEW_MANIFEST: &str = "passes on the old code, but with the new Cargo.toml or Cargo.lock";
 
 /// The new tests on top of the old code.
 pub struct OldRunner {
@@ -51,15 +53,20 @@ impl OldRunner {
         self.built
     }
 
-    /// Whether a test that the change did not touch is known to pass on the old code.
-    pub fn passes(&self, test: &TestCase, home: &TestBinary, timeout: Duration) -> Result<bool> {
-        if !matches!(&self.built, OldCode::Built(built) if !built.new_manifest) {
-            return Ok(false);
-        }
-        match self.find(test, home) {
-            Some(case) => Ok(self.run(case, timeout)? == Outcome::Pass),
-            None => Ok(false),
-        }
+    /// For a test that the change did not touch.
+    pub fn existing(&self, test: &TestCase, home: &TestBinary, timeout: Duration) -> Result<OnOld> {
+        let OldCode::Built(built) = &self.built else {
+            return Ok(OnOld::Unknown("the old code does not build"));
+        };
+        let Some(case) = self.find(test, home) else {
+            return Ok(OnOld::Unknown("not found under this name in the old code"));
+        };
+        Ok(match self.run(case, timeout)? {
+            Outcome::Pass if built.new_manifest => OnOld::Unknown(NEW_MANIFEST),
+            Outcome::Pass => OnOld::Passes,
+            Outcome::Fail | Outcome::TimedOut => OnOld::Fails,
+            Outcome::Cut => OnOld::Unknown("the time was over first"),
+        })
     }
 
     /// `case` and `home` are the test and its program with the change in place.
@@ -176,9 +183,7 @@ impl OldRunner {
         for _ in 0..times {
             match self.run(case, timeout)? {
                 Outcome::Pass if self.has_new_manifest() => {
-                    return Ok(TestVerdict::Unclear(
-                        "passes on the old code, but with the new Cargo.toml or Cargo.lock",
-                    ))
+                    return Ok(TestVerdict::Unclear(NEW_MANIFEST))
                 }
                 Outcome::Pass => return Ok(TestVerdict::NeverRed),
                 Outcome::TimedOut => return Ok(TestVerdict::Hangs),

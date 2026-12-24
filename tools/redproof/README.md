@@ -31,6 +31,8 @@ Then one line for each thing to know, `TAG subject | note`, with functions as `n
 functions without a test come first and what is proven last. Only `UNCHECKED` and `NO TIME` list several.
 
 - `PROVEN`: this test fails when this function alone gets its old body back. Others may too.
+- `LIKELY`: the same, but this test could not be tried on the whole old code, for the reason
+  given. It may be a `MIXED`.
 - `MIXED`: this test fails when this function alone goes back, but passes on the whole old
   code. Old and new code do not fit together, and that is all it shows.
 - `UNPROVEN`: tests run it and all pass without the change. Right for a refactor or a
@@ -39,8 +41,8 @@ functions without a test come first and what is proven last. Only `UNCHECKED` an
 - `NEW`: how many functions did not exist and are run by tests. That is all it says of them.
 - `TIMEOUT`: without the change the test does not finish. An endless loop that was fixed, or
   only slower old code: read it.
-- `not tried, in files or modules it does not have`, only in the first line of `--tests-only`:
-  the old code has no place for these new tests.
+- `NOT TRIED`, only with `--tests-only`: new tests in files or modules that the old code does not
+  have. Nothing is known of them.
 - `NEVER RED`: a new or changed test that passes on the old code. Right for a guard of
   behaviour that stays. Otherwise it proves nothing.
 - `UNCHECKED`: no switch takes this change out everywhere. No verdict on it, but the new tests
@@ -102,6 +104,9 @@ Answers are saved as they come in `<home>/report.txt`, which stderr names at the
   code, so the failure need not be the bug of the issue.
 - A clean report does not mean well tested. It takes this change out and nothing else, so it
   cannot tell that no test joins two features, such as two branches that were tested alone.
+- With `--quick` and `--tests-only`, a test that runs an example of the package by its path may
+  find none or an old one, and a file that one test program declares with `mod` and another
+  through a macro runs only in the first.
 - Doctests are not run. Property tests run with one fixed seed.
 - A test that fails at random can still count as red on the old code: it takes two passes with
   the change and three failures without it.

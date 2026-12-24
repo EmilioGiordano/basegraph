@@ -104,6 +104,7 @@ fn run(cli: &Cli) -> Result<report::Report> {
         Some(home) => std::path::absolute(home).context("resolving the home folder")?,
         None => default_home(&repo)?,
     };
+    snapshot::check_apart(&repo, &home)?;
     let marker = home.join("redproof-home");
     if home.join("tree").exists() && !marker.exists() {
         bail!(
@@ -115,17 +116,35 @@ fn run(cli: &Cli) -> Result<report::Report> {
     std::fs::create_dir_all(&scratch).context("creating the scratch folder")?;
     std::fs::write(&marker, "").context("marking the folder")?;
     // Held until the end: a second run in the same folder would swap files under this build.
-    let lock = std::fs::File::create(home.join("lock")).context("creating the lock file")?;
+    let mut lock = std::fs::File::options();
+    let lock = lock.create(true).truncate(false).write(true);
+    let lock = lock
+        .open(home.join("lock"))
+        .context("creating the lock file")?;
     lock.lock().context("waiting for another redproof")?;
+    let saved = home.join("report.txt");
+    // One of an earlier run would be taken for this one's.
+    if saved.exists() {
+        std::fs::remove_file(&saved).context("removing the earlier report")?;
+    }
 
     let mut clock = Clock::new(cli.timings);
     let snapshot = Snapshot::take(&repo, cli.base.as_deref(), &home)?;
     let files = snapshot.changed_files()?;
+    if files.is_empty() {
+        bail!(
+            "nothing changed since {}: name where the change starts with --base",
+            snapshot.base
+        );
+    }
     let mut changes = read_changes(&snapshot, &files)?;
     clock.lap("snapshot and diff");
     if changes.sites.is_empty() && changes.new_tests.is_empty() {
         return Ok(report::Report {
             base: snapshot.base,
+            no_commits: snapshot.no_commits,
+            quick: cli.quick,
+            tests_only: cli.tests_only,
             fixed: changes.fixed,
             ..Default::default()
         });
@@ -136,9 +155,6 @@ fn run(cli: &Cli) -> Result<report::Report> {
         dirs => dirs.to_vec(),
     };
     let targets = workspaces::choose(&snapshot.dir, &dirs, &cli.packages, &files)?;
-    let saved = home.join("report.txt");
-    // One of an earlier run would be taken for this one's.
-    let _ = std::fs::remove_file(&saved);
     eprintln!("results as they come: {}", saved.display());
     let session = Session {
         cli,
@@ -171,6 +187,7 @@ fn run(cli: &Cli) -> Result<report::Report> {
         done = Some(with_done(found.report));
     }
     let mut report = done.context("no workspace to test")?;
+    report.no_commits = snapshot.no_commits;
     report.not_run_why = workspaces::reasons(&snapshot.dir, &report.not_run, &tested);
     let _ = std::fs::write(&saved, report.text());
     Ok(report)
@@ -263,7 +280,9 @@ impl Session<'_> {
         // Tests that a macro makes have no name to look for.
         let unseen = |f: &&Fixed| f.reason.contains("tests that have no name here");
         report.fixed = changes.fixed.iter().filter(unseen).cloned().collect();
+        report.unfinished = true;
         save(&report);
+        report.unfinished = false;
         Ok(Checked { report, tested })
     }
 

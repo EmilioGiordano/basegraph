@@ -14,6 +14,8 @@ pub struct Snapshot {
     /// Written over and cleaned on every use: always a folder of redproof's own.
     pub dir: PathBuf,
     pub base: String,
+    /// The base is the current commit.
+    pub no_commits: bool,
     /// The folder asked for, inside the repository.
     pub inside: PathBuf,
     tree: String,
@@ -43,15 +45,13 @@ impl Snapshot {
         let ask =
             |args: &[&str]| -> Result<String> { Ok(git::run(top, args, &[])?.trim().to_string()) };
         let absolute = "--path-format=absolute";
-        let repo = PathBuf::from(ask(&["rev-parse", "--show-toplevel"])?);
-        if home.starts_with(&repo) || repo.starts_with(home) {
-            bail!("--home must be a folder apart from the repository");
-        }
+        let repo = top_of(top)?;
         let inside = PathBuf::from(ask(&["rev-parse", "--show-prefix"])?);
         let base = match base {
             Some(base) => ask(&["merge-base", "HEAD", base])?,
             None => usual_base(top)?,
         };
+        let no_commits = ask(&["rev-parse", "HEAD"])? == base;
         let own_objects = home.join("objects");
         std::fs::create_dir_all(&own_objects).context("creating the object folder")?;
         let objects = vec![
@@ -76,6 +76,7 @@ impl Snapshot {
             git_dir,
             dir: home.join("tree"),
             base,
+            no_commits,
             inside,
             tree,
             objects,
@@ -129,6 +130,34 @@ impl Snapshot {
 
     pub fn base_text(&self, path: &str) -> Result<String> {
         git::run(&self.repo, &["show", &format!("{}:{path}", self.base)], &[])
+    }
+}
+
+/// Before anything is written to `home`.
+pub fn check_apart(repo: &Path, home: &Path) -> Result<()> {
+    let (repo, home) = (resolved(&top_of(repo)?), resolved(home));
+    if home.starts_with(&repo) || repo.starts_with(&home) {
+        bail!("--home must be a folder apart from the repository");
+    }
+    Ok(())
+}
+
+fn top_of(repo: &Path) -> Result<PathBuf> {
+    let top = git::run(repo, &["rev-parse", "--show-toplevel"], &[])?;
+    Ok(PathBuf::from(top.trim()))
+}
+
+/// One spelling for a path whose last folders may not exist yet.
+fn resolved(path: &Path) -> PathBuf {
+    let known = |p: &Path| {
+        Some((
+            p.canonicalize().ok()?,
+            path.strip_prefix(p).ok()?.to_owned(),
+        ))
+    };
+    match path.ancestors().find_map(known) {
+        Some((start, rest)) => start.join(rest),
+        None => path.to_path_buf(),
     }
 }
 

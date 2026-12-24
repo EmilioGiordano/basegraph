@@ -24,6 +24,7 @@ pub fn merge(first: Report, second: Report) -> Report {
     not_run.retain(|t| second.not_run.contains(t));
     Report {
         base: first.base,
+        no_commits: first.no_commits || second.no_commits,
         unfinished: first.unfinished || second.unfinished,
         tests_run: first.tests_run + second.tests_run,
         quick: first.quick || second.quick,
@@ -55,6 +56,12 @@ fn settle(
 ) {
     let of_site = |f: &Fixed| f.file == site.file && f.label == site.function.label;
     let only_there = |f: &Fixed| of_site(f) && !own.fixed.contains(f);
+    let twin = |s: &Site| s.file == site.file && s.function.label == site.function.label;
+    if own.sites.iter().filter(|(s, _)| twin(s)).count() > 1 {
+        // The line of the other run does not tell which of them it is about.
+        sites.push((site.clone(), verdict.clone()));
+        return;
+    }
     let ran = !matches!(verdict, Verdict::Unreached | Verdict::NewCode(0));
     if ran {
         fixed.retain(|f| !only_there(f));
@@ -99,7 +106,8 @@ fn strength(verdict: &Verdict) -> u8 {
         Verdict::Cut => 3,
         Verdict::Mixed(_) => 4,
         Verdict::Hangs(_) => 5,
-        Verdict::Proven(_) => 6,
+        Verdict::Likely(..) => 6,
+        Verdict::Proven(_) => 7,
     }
 }
 
@@ -171,6 +179,16 @@ mod tests {
             let unseen = both(judged(Verdict::Unreached));
             assert_eq!((unseen.sites.len(), unseen.fixed.len()), (0, 1));
         }
+    }
+
+    #[test]
+    fn two_functions_with_one_name_lose_no_line() {
+        let mut other = site();
+        other.function.line += 5;
+        let mut own = judged(Verdict::Unproven(1));
+        own.sites.push((other, Verdict::Unreached));
+        let merged = merge(own, unchecked("a", "old body does not compile here"));
+        assert_eq!((merged.sites.len(), merged.fixed.len()), (2, 1));
     }
 
     #[test]

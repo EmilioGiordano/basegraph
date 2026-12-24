@@ -9,6 +9,9 @@ use crate::sites::{Fixed, NewTest, Site};
 pub enum Verdict {
     /// This test fails once the change is reverted.
     Proven(String),
+    /// This test fails once only this change is reverted. What it does on the whole old code is
+    /// not known, for this reason.
+    Likely(String, &'static str),
     /// This test does not finish once it is reverted.
     Hangs(String),
     /// This test fails once only this change is reverted, but passes on the whole old code.
@@ -43,6 +46,8 @@ pub enum TestVerdict {
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     pub base: String,
+    /// The branch has no commits after the base.
+    pub no_commits: bool,
     /// The run goes on, so answers are missing and some may change.
     pub unfinished: bool,
     pub tests_run: usize,
@@ -70,8 +75,8 @@ impl Report {
     pub fn has_gaps(&self) -> bool {
         let gap = |v: &Verdict| !matches!(v, Verdict::Proven(_) | Verdict::NewCode(1..));
         let test_gap = |v: &TestVerdict| {
-            use TestVerdict::{Homeless, NeedsChange, NewPlace, Red};
-            !matches!(v, Red | NeedsChange | NewPlace | Homeless)
+            use TestVerdict::{NeedsChange, NewPlace, Red};
+            !matches!(v, Red | NeedsChange | NewPlace)
         };
         self.sites.iter().any(|(_, v)| gap(v))
             || self.new_tests.iter().any(|(_, v)| test_gap(v))
@@ -109,19 +114,21 @@ impl Report {
             };
             line(out, tag, test, &format!("new test, {note}"));
         }
+        let homeless = self.new_tests.iter();
+        let homeless = homeless.filter(|(_, v)| *v == TestVerdict::Homeless);
+        let homeless: Vec<&str> = homeless.map(|(test, _)| test.as_str()).collect();
+        if !homeless.is_empty() {
+            let note = "new tests in files or modules that the old code does not have";
+            line(out, "NOT TRIED", &few(&homeless), note);
+        }
         let mut not_run: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for test in &self.not_run {
             not_run.entry(&test.file).or_default().push(&test.path);
         }
         for (file, tests) in not_run {
-            let more = match tests.len().saturating_sub(3) {
-                0 => String::new(),
-                more => format!(" and {more} more"),
-            };
-            let names = tests[..tests.len().min(3)].join(", ");
             let why = self.not_run_why.get(file).map(String::as_str);
             let why = why.unwrap_or("ignored or in no tested package");
-            let note = format!("new tests, {why}: {names}{more}");
+            let note = format!("new tests, {why}: {}", few(&tests));
             line(out, "NOT RUN", file, &note);
         }
         for test in &self.broken {
@@ -154,6 +161,11 @@ impl Report {
                 Verdict::Hangs(by) => {
                     let note = format!("without the change this does not finish: {by}");
                     line(&mut doubts, "TIMEOUT", &place, &note);
+                    continue;
+                }
+                Verdict::Likely(by, why) => {
+                    let note = format!("{by}, but on the whole old code: {why}");
+                    line(&mut doubts, "LIKELY", &place, &note);
                     continue;
                 }
                 Verdict::Mixed(by) => {
@@ -209,6 +221,12 @@ impl Report {
 
     fn header(&self) -> String {
         let base = &self.base[..self.base.len().min(9)];
+        if self.unfinished && self.tests_only {
+            return format!(
+                "redproof against {base}, UNFINISHED: {} new tests have an answer so far.\n",
+                self.new_tests.len(),
+            );
+        }
         if self.unfinished {
             return format!(
                 "redproof against {base}, UNFINISHED: {} functions and {} new tests have an answer so far. PROVEN may still turn into MIXED, UNPROVEN and UNREACHED into PROVEN.\n",
@@ -235,10 +253,7 @@ impl Report {
         for (verdict, what) in [
             (TestVerdict::NeedsChange, "do not compile on it"),
             (TestVerdict::NewPlace, "test new files or modules"),
-            (
-                TestVerdict::Homeless,
-                "not tried, in files or modules it does not have",
-            ),
+            (TestVerdict::Homeless, "not tried"),
         ] {
             let tests = count(verdict);
             if tests > 0 {
@@ -269,6 +284,9 @@ impl Report {
                 "--quick: only the new tests ran, others may run or prove the functions.\n",
             );
         }
+        if self.no_commits {
+            out.push_str("No commits after the base: only uncommitted changes were checked.\n");
+        }
         if self.tests_only {
             out.push_str("--tests-only: takes for granted that the new tests pass with the change. Which functions lack a test, --quick tells.\n");
         }
@@ -292,6 +310,14 @@ impl Report {
         {
             out.push_str("NEVER RED: right for a test that guards what the change keeps, else it proves nothing. Property tests ran one seed.\n");
         }
+    }
+}
+
+fn few(names: &[&str]) -> String {
+    let shown = names[..names.len().min(3)].join(", ");
+    match names.len().saturating_sub(3) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
     }
 }
 
