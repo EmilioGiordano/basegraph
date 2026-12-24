@@ -11,11 +11,15 @@ pub enum Verdict {
     Proven(String),
     /// This test does not finish once it is reverted.
     Hangs(String),
+    /// This test fails once only this change is reverted, but passes on the whole old code.
+    Mixed(String),
     /// This many tests run the change and all pass without it.
     Unproven(usize),
     Unreached,
     /// A function that did not exist, run by at least this many tests.
     NewCode(usize),
+    /// The time was over before an answer.
+    Cut,
 }
 
 /// What a new test does on the old code.
@@ -46,6 +50,8 @@ pub struct Report {
     pub new_tests: Vec<(String, TestVerdict)>,
     /// Tests that fail with nothing reverted, so they prove nothing.
     pub broken: Vec<String>,
+    /// The time was over before everything was tried.
+    pub cut: bool,
     /// Why the old code does not build next to the new tests.
     pub old_code_error: Option<String>,
 }
@@ -113,6 +119,11 @@ impl Report {
                     line(out, "TIMEOUT", &place, &note);
                     continue;
                 }
+                Verdict::Mixed(by) => {
+                    let note = format!("fails with only this gone, passes on the old code: {by}");
+                    line(out, "MIXED", &place, &note);
+                    continue;
+                }
                 Verdict::NewCode(1..) => {
                     new += 1;
                     continue;
@@ -122,6 +133,7 @@ impl Report {
                     "UNPROVEN"
                 }
                 Verdict::Unreached | Verdict::NewCode(_) => "UNREACHED",
+                Verdict::Cut => "NO TIME",
             };
             lacking.entry((tag, &site.file)).or_default().push(name);
         }
@@ -184,11 +196,14 @@ impl Report {
                 "--quick: only the new tests ran, others may run or prove the functions.\n",
             );
         }
-        if self
-            .sites
-            .iter()
-            .any(|(_, v)| matches!(v, Verdict::Unproven(_)))
-        {
+        let any = |is_it: fn(&Verdict) -> bool| self.sites.iter().any(|(_, v)| is_it(v));
+        if self.cut {
+            out.push_str("The time was over before all was tried: raise --limit for the rest.\n");
+        }
+        if any(|v| matches!(v, Verdict::Mixed(_))) {
+            out.push_str("MIXED: the test trips on old and new code together, it does not show the old fault.\n");
+        }
+        if any(|v| matches!(v, Verdict::Unproven(_))) {
             out.push_str("UNPROVEN: right for a refactor or a speed-up, else a test is missing.\n");
         }
         if self

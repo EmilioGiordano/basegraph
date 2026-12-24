@@ -24,6 +24,16 @@ pub enum Outcome {
     Pass,
     Fail,
     TimedOut,
+    /// The time for the whole run was over first.
+    Cut,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limit {
+    /// What this test may take.
+    pub timeout: Duration,
+    /// When the time for the whole run is over.
+    pub end: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -67,13 +77,17 @@ impl Runner {
     }
 
     /// Every test once with nothing reverted, noting the changes each one goes through.
-    pub fn baseline(&self, cases: &[TestCase]) -> Result<Vec<Baseline>> {
+    pub fn baseline(&self, cases: &[TestCase], end: Instant) -> Result<Vec<Baseline>> {
+        let limit = Limit {
+            timeout: self.first_timeout,
+            end,
+        };
         self.in_parallel(cases.len(), |at| {
             let trace = self
                 .scratch
                 .join(format!("trace-{}-{at}", std::process::id()));
             let started = Instant::now();
-            let outcome = self.run(&cases[at], None, Some(&trace), self.first_timeout)?;
+            let outcome = self.run(&cases[at], None, Some(&trace), limit)?;
             let time = started.elapsed();
             let text = std::fs::read_to_string(&trace).unwrap_or_default();
             let _ = std::fs::remove_file(&trace);
@@ -90,8 +104,11 @@ impl Runner {
         case: &TestCase,
         arm: Option<&str>,
         trace: Option<&Path>,
-        timeout: Duration,
+        limit: Limit,
     ) -> Result<Outcome> {
+        if Instant::now() >= limit.end {
+            return Ok(Outcome::Cut);
+        }
         let binary = &self.binaries[case.binary];
         let mut cmd = command(binary);
         cmd.args([case.name.as_str(), "--exact"])
@@ -119,10 +136,15 @@ impl Runner {
                     Outcome::Fail
                 });
             }
-            if started.elapsed() > timeout {
-                child.kill().context("stopping a test that hangs")?;
-                child.wait().context("stopping a test that hangs")?;
-                return Ok(Outcome::TimedOut);
+            let hangs = started.elapsed() > limit.timeout;
+            if hangs || Instant::now() >= limit.end {
+                child.kill().context("stopping a test")?;
+                child.wait().context("stopping a test")?;
+                return Ok(if hangs {
+                    Outcome::TimedOut
+                } else {
+                    Outcome::Cut
+                });
             }
             std::thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_millis(25));

@@ -18,6 +18,8 @@ Then one line for each thing to know, `TAG subject | note`. New tests come first
 `name:line`. Functions with the same lack share the line of their file.
 
 - `PROVEN`: this test fails when this function alone gets its old body back. Others may too.
+- `MIXED`: this test fails when this function alone goes back, but passes on the whole old
+  code. Old and new code do not fit together, and that is all it shows.
 - `UNPROVEN`: tests run it and all pass without the change. Right for a refactor or a
   speed-up. Otherwise a test is missing.
 - `UNREACHED`: no test runs it.
@@ -33,6 +35,7 @@ Then one line for each thing to know, `TAG subject | note`. New tests come first
 - `FLAKY`: a new test that fails on some runs with the change in place.
 - `NOT RUN`: a new test that is ignored or in no tested package. A crate outside the workspace
   needs a run of its own with `--cargo-dir`.
+- `NO TIME`: `--limit` was over before the answer. New tests say it as `UNCLEAR`.
 - `BROKEN`: a test that is new or runs a changed function fails with the change in place.
 
 `(with x, y)` after a function: those changes went back together with it.
@@ -46,6 +49,8 @@ when there is no report, with the reason on stderr.
   of dependents count only when named.
 - `--quick`: only the new and changed tests. For a fix with its tests, in a package whose
   other tests are slow.
+- `--limit <seconds>`: time for running tests, 600 by default. Builds come on top. What has
+  no answer by then is reported as such.
 - `--cargo-dir <folder>`: the Cargo workspace, when it is not at the root of the repository.
 - `-j`, `--test-threads`: cores for the build and tests at the same time.
 - `--home <folder>`: where it builds. By default one folder in the user cache for all the
@@ -76,5 +81,6 @@ when there is no report, with the reason on stderr.
 - Changes inside macro calls, in build scripts and in files that are not Rust are `UNCHECKED`.
 - No line for changed test helpers and fixtures, `.md` files, files with a leading dot and
   saved seeds of property tests.
-- Modules with a `#[path]` attribute: their new tests are `NOT RUN`.
+- A change of `pub` alone gets no line.
+- Stopped from outside, it leaves its `cargo` or test running.
 - Code that no test build compiles, such as another platform's, is `UNREACHED`.

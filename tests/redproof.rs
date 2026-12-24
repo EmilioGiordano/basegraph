@@ -598,6 +598,89 @@ suite! {{
 }
 
 #[test]
+fn a_test_in_a_file_with_a_path_attribute_is_found() {
+    let report = check(
+        "path",
+        &[
+            ("src/lib.rs", "pub mod calc;\n"),
+            (
+                "src/calc.rs",
+                "pub fn a() -> u8 { 1 }\n#[cfg(test)]\n#[path = \"calc_checks.rs\"]\nmod tests;\n",
+            ),
+            ("src/calc_checks.rs", "fn helper() {}\n"),
+            ("tests/it.rs", "#[path = \"it/values.rs\"]\nmod numbers;\n"),
+            ("tests/it/values.rs", "\n"),
+        ],
+        &[
+            (
+                "src/calc.rs",
+                "pub fn a() -> u8 { 2 }\n#[cfg(test)]\n#[path = \"calc_checks.rs\"]\nmod tests;\n",
+            ),
+            (
+                "src/calc_checks.rs",
+                "fn helper() -> u8 { 2 }\n#[test] fn two() { assert_eq!(super::a(), helper()); }\n",
+            ),
+            (
+                "tests/it/values.rs",
+                "#[test] fn small() { assert!(demo::calc::a() < 9); }\n",
+            ),
+        ],
+        &[(" a:", "PROVEN"), ("numbers::small", "NEVER RED")],
+    );
+    assert!(
+        report.contains("1 functions to check, 2 tests run; 2 new tests, 1 fail"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_test_that_only_fails_on_a_mix_of_old_and_new_is_no_proof() {
+    let lib = |by: u32, more: &str| {
+        format!("pub fn write(x: u32) -> u32 {{ x * {by} }}\npub fn read(x: u32) -> u32 {{ x / {by} }}\n{more}")
+    };
+    let comes_back = "#[test] fn comes_back() { assert_eq!(demo::read(demo::write(8)), 8); }\n";
+    let mixed = [(" write:", "MIXED"), (" read:", "MIXED")];
+    check(
+        "mixed",
+        &[("src/lib.rs", &lib(1, ""))],
+        &[("src/lib.rs", &lib(2, "")), ("tests/it.rs", comes_back)],
+        &mixed,
+    );
+    // The same with the old code in a build of its own and a test that did not change.
+    let report = check(
+        "mixed_old",
+        &[("src/lib.rs", &lib(1, "")), ("tests/it.rs", comes_back)],
+        &[
+            ("src/lib.rs", &lib(2, "pub fn extra() {}\n")),
+            ("tests/new.rs", "#[test] fn runs() { demo::extra(); }\n"),
+        ],
+        &mixed,
+    );
+    assert!(!report.contains("PROVEN"), "{report}");
+}
+
+#[test]
+fn a_run_that_takes_too_long_still_gives_a_report() {
+    let repo = Repo::new("limit");
+    repo.write("src/lib.rs", "pub fn a() -> u8 { 1 }\n");
+    repo.commit();
+    repo.write(
+        "src/lib.rs",
+        "pub fn a() -> u8 { 2 }\npub(crate) const B: u8 = 1;\n",
+    );
+    repo.write(
+        "tests/it.rs",
+        "#[test] fn slow() { std::thread::sleep(std::time::Duration::from_secs(60)); demo::a(); }\n",
+    );
+    let output = repo.redproof_with(&["--limit", "2"]);
+    let report = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert!(line(&report, " a:").starts_with("NO TIME"), "{report}");
+    assert!(line(&report, " slow |").starts_with("UNCLEAR"), "{report}");
+    assert!(report.contains("raise --limit"), "{report}");
+}
+
+#[test]
 fn a_new_workspace_crate_does_not_stop_the_old_build() {
     let root = |members: &str, needs: &str| {
         format!("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{needs}[workspace]\nmembers = [{members}]\n")

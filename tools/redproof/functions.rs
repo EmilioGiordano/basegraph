@@ -133,7 +133,7 @@ fn walk(items: &[Item], module: &str, out: &mut FileIndex) {
                         other => out.other(
                             module,
                             &format!("impl {target}"),
-                            format!("{header} {}", tokens(other)),
+                            format!("{header} {}", tokens_for_all(other)),
                         ),
                     }
                 }
@@ -176,9 +176,11 @@ fn walk(items: &[Item], module: &str, out: &mut FileIndex) {
             }
             Item::Const(c) if module.is_empty() => out.items.push(Other {
                 constant: Some((c.ident.to_string(), c.span().byte_range())),
-                ..Other::new(module, &item_label(item), &tokens(c))
+                ..Other::new(module, &item_label(item), &tokens_for_all(c))
             }),
-            other => out.other(module, &item_label(other), tokens(other)),
+            // The rules of a macro and what a call passes to it are only text.
+            Item::Macro(_) => out.other(module, &item_label(item), tokens(item)),
+            other => out.other(module, &item_label(other), tokens_for_all(other)),
         }
     }
 }
@@ -649,6 +651,39 @@ fn tokens(node: &impl ToTokens) -> String {
     strip_docs(node.to_token_stream()).to_string()
 }
 
+/// Without `pub` and its kind: who may use an item does not change what it does.
+fn tokens_for_all(node: &impl ToTokens) -> String {
+    strip_visibility(strip_docs(node.to_token_stream())).to_string()
+}
+
+fn strip_visibility(stream: TokenStream) -> TokenStream {
+    let mut out = Vec::new();
+    let mut trees = stream.into_iter().peekable();
+    while let Some(tree) = trees.next() {
+        match tree {
+            TokenTree::Ident(word) if word == "pub" => {
+                trees.next_if(is_scope);
+            }
+            TokenTree::Group(g) => out.push(TokenTree::Group(proc_macro2::Group::new(
+                g.delimiter(),
+                strip_visibility(g.stream()),
+            ))),
+            other => out.push(other),
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The `(crate)` of `pub(crate)`, and not the tuple of `pub (u8, u8)`.
+fn is_scope(tree: &TokenTree) -> bool {
+    let TokenTree::Group(group) = tree else {
+        return false;
+    };
+    let words: Vec<String> = group.stream().into_iter().map(|t| t.to_string()).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    matches!(words[..], ["crate" | "self" | "super"] | ["in", ..])
+}
+
 fn strip_docs(stream: TokenStream) -> TokenStream {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     let mut out = Vec::with_capacity(trees.len());
@@ -706,6 +741,24 @@ mod tests {
         let one = index("fn a() { /* x */ let b = 1; }").unwrap();
         let two = index("/// Doc.\nfn a() {\n    // y\n    let b = 1;\n}").unwrap();
         assert_eq!(one.functions[0].body_tokens, two.functions[0].body_tokens);
+    }
+
+    #[test]
+    fn who_may_use_an_item_is_not_part_of_it() {
+        let item = |source: &str| index(source).unwrap().items[0].tokens.clone();
+        assert_eq!(
+            item("const A: u8 = 1;"),
+            item("pub(crate) const A: u8 = 1;")
+        );
+        assert_eq!(
+            item("struct A(u8);"),
+            item("pub struct A(pub(in a::b) u8);")
+        );
+        assert_ne!(item("struct A(pub (u8, u8));"), item("struct A(pub u8);"));
+        assert_ne!(
+            item("macro_rules! m { (pub) => {} }"),
+            item("macro_rules! m { () => {} }")
+        );
     }
 
     #[test]

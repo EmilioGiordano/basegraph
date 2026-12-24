@@ -64,6 +64,10 @@ struct Cli {
     /// Seconds one test gets at least without the change, before it counts as hanging.
     #[arg(long, default_value_t = 20)]
     least_timeout: u64,
+    /// Seconds for running tests, all together. Builds come on top. What is left without an
+    /// answer then is reported as such.
+    #[arg(long, default_value_t = 600)]
+    limit: u64,
     /// Run only the new and changed tests.
     #[arg(long)]
     quick: bool,
@@ -120,7 +124,9 @@ fn run(cli: &Cli) -> Result<report::Report> {
 
     let cargo_dir = snapshot.dir.join(&cli.cargo_dir);
     let packages = if cli.packages.is_empty() {
-        touched_packages(&snapshot.dir, &cargo_dir, &files)?
+        let packages = touched_packages(&snapshot.dir, &cargo_dir, &files)?;
+        eprintln!("testing {} (-p to choose)", packages.join(", "));
+        packages
     } else {
         cli.packages.clone()
     };
@@ -145,6 +151,7 @@ fn run(cli: &Cli) -> Result<report::Report> {
         judge::Scope {
             base,
             quick: cli.quick,
+            limit: Duration::from_secs(cli.limit),
         },
         &mut clock,
         |new_tests| {
