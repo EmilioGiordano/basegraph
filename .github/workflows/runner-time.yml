@@ -1,0 +1,92 @@
+name: Redproof time on a runner
+
+on:
+  push:
+    branches: [test/redproof-runner-time]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: redproof-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  REDPROOF_REV: "a03cb53c3e890b8b7d92c5b5dec8a0fdb60b82b8"
+
+jobs:
+  # Information for the review, never a gate: gaps and a missing report leave the job green.
+  report:
+    name: "PR ${{ matrix.pr }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: [783, 789, 812]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: EmilioGiordano/Zenkai
+          ref: refs/pull/${{ matrix.pr }}/merge
+          persist-credentials: false
+          # The merge commit and the base it is compared with.
+          fetch-depth: 2
+
+      # app and grid stay out: GPUI makes their build too long for a report.
+      - name: Find the changed crates
+        id: changed
+        run: |
+          args=()
+          for manifest in crates/*/Cargo.toml vendor/*/Cargo.toml; do
+            folder=${manifest%/Cargo.toml}
+            case "$folder" in
+              crates/app | crates/grid) continue ;;
+              crates/*) workspace=. ;;
+              *) workspace=$folder ;;
+            esac
+            if git diff --quiet HEAD^1 HEAD -- "$folder/*.rs"; then continue; fi
+            name=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$manifest" | head -n 1)
+            case " ${args[*]} " in
+              *" --cargo-dir $workspace "*) ;;
+              *) args+=(--cargo-dir "$workspace") ;;
+            esac
+            args+=(-p "$name")
+          done
+          echo "args=${args[*]}" >> "$GITHUB_OUTPUT"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "No Rust change outside crates/app and crates/grid." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Install the toolchain from rust-toolchain.toml
+        if: steps.changed.outputs.args != ''
+        run: rustup toolchain install
+
+      - name: Install redproof
+        if: steps.changed.outputs.args != ''
+        run: cargo install --git https://github.com/EmilioGiordano/basegraph --rev "$REDPROOF_REV" --locked --bin redproof codegraph
+
+      - name: Look for changed functions that no test notices
+        if: steps.changed.outputs.args != ''
+        env:
+          ARGS: ${{ steps.changed.outputs.args }}
+        run: |
+          home=$RUNNER_TEMP/redproof
+          # Outside the checkout, where it would count as a change.
+          report=$RUNNER_TEMP/report.txt
+          read -ra args <<< "$ARGS"
+          code=0
+          timeout 22m redproof --quick --base HEAD^1 --limit 300 --home "$home" --timings "${args[@]}" > "$report" || code=$?
+          if [ "$code" -gt 1 ]; then
+            echo "::warning::redproof did not finish (exit $code), see the log of this step"
+            if [ -f "$home/report.txt" ]; then cp "$home/report.txt" "$report"; fi
+          fi
+          cat "$report"
+          {
+            echo '```'
+            cat "$report"
+            echo '```'
+            echo "What each word means: https://github.com/EmilioGiordano/basegraph/blob/$REDPROOF_REV/tools/redproof/README.md"
+          } >> "$GITHUB_STEP_SUMMARY"
