@@ -23,14 +23,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pr: [783, 789, 812]
+        include:
+          - { pr: 783, commit: f03ef0341095643ba476792e9984647283713da9 }
+          - { pr: 789, commit: a385e30420cd1f92345bcf3749abe5db920f2abd }
+          - { pr: 812, commit: 6230e4707811e04f4d715df30f7efb8181b214ad }
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           repository: EmilioGiordano/Zenkai
-          ref: refs/pull/${{ matrix.pr }}/merge
+          ref: ${{ matrix.commit }}
           persist-credentials: false
           # The merge commit and the base it is compared with.
           fetch-depth: 2
